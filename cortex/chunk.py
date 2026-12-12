@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from typing import Iterator
 
 from . import config
-from .markdown import parse
+from .markdown import Structure, parse
 
 # Bump when chunking output changes for the same input; it is part of the
 # embedding reuse key, so a bump invalidates every cached vector.
@@ -38,8 +38,7 @@ class Chunk:
     end_line: int = 0
 
 
-def _sections(md: str):
-    st = parse(md)
+def _sections(md: str, st: Structure):
     lines = md.splitlines(keepends=True)
     start = st.frontmatter[1] if st.frontmatter else 0
     end = st.headings[0].line - 1 if st.headings else len(lines)
@@ -80,9 +79,9 @@ def _pack(text: str, size: int, overlap: int) -> Iterator[tuple[int, str]]:
         start = max(end - overlap, start + 1)
 
 
-def chunk_markdown(path: str, md: str) -> list[Chunk]:
+def chunk_markdown(path: str, md: str, *, structure: Structure | None = None) -> list[Chunk]:
     out = []
-    for heading, section, start in _sections(md):
+    for heading, section, start in _sections(md, structure or parse(md)):
         offsets = [0]
         for line in section.splitlines(keepends=True):
             offsets.append(offsets[-1] + len(line))

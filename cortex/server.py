@@ -93,6 +93,7 @@ def semantic_search(query: str, k: int = 8) -> str:
     "notes about hallucination" — where the wording won't match literally.
     Returns ranked passages with path, heading breadcrumb and similarity score.
     """
+    config.require("semantic")
     with _db() as db:
         return _fmt_hits(store.search(db, embed.embed_query(query), k))
 
@@ -104,6 +105,7 @@ def related_notes(path: str, k: int = 8) -> str:
     Embeds the note's content and returns the nearest other passages, excluding
     the note itself — like Smart Connections' "related notes" pane.
     """
+    config.require("semantic")
     try:
         text = vault.read_any(path)
     except (vault.VaultError, PermissionError) as e:
@@ -235,7 +237,7 @@ def vault_stats() -> str:
 
 
 # ============================================================================
-# Write & manage  (the watcher reindexes anything written here within ~2s)
+# Write & manage. Refresh via an explicit build or the optional watcher.
 # ============================================================================
 
 # expected_version (all write tools): "" = unconditional (legacy behaviour);
@@ -296,15 +298,16 @@ def move_note(src: str, dst: str, update_links: bool = False, expected_version: 
 
 @mcp.tool()
 def create_from_template(template: str, target: str, variables: str = "",
-                         overwrite: bool = False) -> str:
+                         overwrite: bool = False, expected_version: str = "") -> str:
     """Create `target` from a template note, substituting {{placeholders}}.
     {{date}}/{{time}}/{{datetime}} are built in; pass more as a JSON object in
-    `variables` (e.g. '{"title": "Project Alpha", "lead": "Alice"}')."""
+    `variables` (e.g. '{"title": "Project Alpha", "lead": "Alice"}').
+    For updates pass overwrite=True and the target's expected_version."""
     try:
         vars_dict = json.loads(variables) if variables.strip() else {}
     except json.JSONDecodeError as e:
         return f"Error: variables must be a JSON object ({e})"
-    return _safe(vault.create_from_template, template, target, vars_dict, overwrite)
+    return _safe(vault.create_from_template, template, target, vars_dict, overwrite, expected_version)
 
 
 @mcp.tool()
@@ -323,6 +326,7 @@ def search_filtered(query: str, field: str, value: str = "", k: int = 8) -> str:
     """Semantic search constrained to notes whose frontmatter matches a property —
     e.g. field='status' value='active', or field='type' value='literature'. Pairs
     meaning-based ranking with this vault's property organisation."""
+    config.require("semantic")
     allowed = set(vault.search_frontmatter(field, value or None))
     if not allowed:
         return f"No notes with {field}={value or '(any)'}."
@@ -335,6 +339,7 @@ def search_filtered(query: str, field: str, value: str = "", k: int = 8) -> str:
 def hybrid_search(query: str, k: int = 8) -> str:
     """Hybrid keyword + semantic search (BM25 ⊕ vector, rank-fused). Beats pure
     semantic when exact terms matter — a method name, an acronym, a file name."""
+    config.require("semantic")
     with _db() as db:
         return _fmt_hits(store.search_hybrid(db, query, embed.embed_query(query), k))
 
@@ -413,8 +418,7 @@ def graph_export(fmt: str = "mermaid") -> str:
 
 @mcp.tool()
 def reindex() -> str:
-    """Re-embed notes changed since the last index (incremental, fast). The
-    watcher normally does this automatically; call this to force a refresh.
+    """Refresh the index incrementally. Semantic mode can call a provider.
     Returns index stats plus this run's per-state counts (indexed / unchanged /
     failed / changed_during_run / pruned, chunks embedded vs reused)."""
     # quiet: build's progress lines must never reach stdout in stdio mode.

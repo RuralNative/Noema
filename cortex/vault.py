@@ -38,7 +38,7 @@ import yaml
 from ruamel.yaml import YAML as _RoundTripYAML
 
 from . import config, extract
-from .markdown import frontmatter_parts, parse as parse_structure, version_of
+from .markdown import Structure, frontmatter_parts, parse as parse_structure, version_of
 
 try:
     import fcntl
@@ -505,13 +505,14 @@ def metadata(rel: str) -> dict:
     data = full.read_bytes()
     md = data.decode("utf-8", errors="replace")
     fm, body = split_frontmatter(md)
+    structure = parse_structure(md)
     st = full.stat()
     return {
         "path": rel,
         "version": version_of(data),
         "frontmatter": fm,
-        "headings": [h.title for h in parse_structure(md).headings],
-        "outgoing_links": _wiki_targets(md),
+        "headings": [h.title for h in structure.headings],
+        "outgoing_links": _wiki_targets(structure),
         "words": len(body.split()),
         "bytes": st.st_size,
         "modified": datetime.fromtimestamp(st.st_mtime).isoformat(timespec="seconds"),
@@ -800,14 +801,14 @@ def search_frontmatter(field: str, value: str | None = None) -> list[str]:
 
 # --- wiki-link graph ---------------------------------------------------------
 
-def _wiki_targets(md: str) -> list[str]:
+def _wiki_targets(structure: Structure) -> list[str]:
     from .links import _links_in
-    return sorted({target for _, _, kind, _, target, _ in _links_in(parse_structure(md))
+    return sorted({target for _, _, kind, _, target, _ in _links_in(structure)
                    if kind in ("wikilink", "embed") and target})
 
 
 def outgoing_links(rel: str) -> list[str]:
-    return _wiki_targets(read_note(rel))
+    return _wiki_targets(parse_structure(read_note(rel)))
 
 
 def backlinks(rel: str) -> list[str]:
@@ -836,7 +837,7 @@ def link_graph() -> dict:
             "domain": fm.get("domain"),
             "tags": tags if isinstance(tags, list) else ([tags] if tags else []),
         })
-        for target in _wiki_targets(md):
+        for target in _wiki_targets(parse_structure(md)):
             matches, _ = _resolve_wiki(ix, rel, target)
             dst = matches[0] if len(matches) == 1 and matches[0] in allowed else None
             if dst and dst != rel and (rel, dst) not in seen:
@@ -868,9 +869,10 @@ def render_template(template_rel: str, variables: dict | None = None) -> str:
 
 
 def create_from_template(template_rel: str, target_rel: str,
-                         variables: dict | None = None, overwrite: bool = False) -> dict:
+                         variables: dict | None = None, overwrite: bool = False,
+                         expected_version: str = "") -> dict:
     content = render_template(template_rel, variables)
-    res = write_note(target_rel, content, overwrite=overwrite)
+    res = write_note(target_rel, content, overwrite=overwrite, expected_version=expected_version)
     res["from_template"] = template_rel
     return res
 

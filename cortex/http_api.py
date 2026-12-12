@@ -48,6 +48,7 @@ def _hits(hits):
 
 
 def _search(query, k, *, hybrid=False):
+    config.require("semantic")
     with closing(store.connect()) as db:
         vector = embed.embed_query(query)
         return store.search_hybrid(db, query, vector, k) if hybrid else store.search(db, vector, k)
@@ -249,6 +250,7 @@ class _Handler(BaseHTTPRequestHandler):
                 hits = _search(query, k, hybrid=True)
                 self._send(200, _hits(hits))
             elif u.path == "/ask":
+                config.require("semantic", "generation", "network")
                 query = (data.get("query") or "").strip()
                 k = int(data.get("k", 6))
                 if not query:
@@ -256,8 +258,7 @@ class _Handler(BaseHTTPRequestHandler):
                 claude_bin = claude.find_claude()
                 if not claude_bin:
                     return self._send(200, {"answer": None, "sources": [],
-                        "error": "Ask is off: the Claude Code CLI wasn't found. Install Claude Code (or set "
-                                 "CORTEX_CLAUDE_BIN). Uses your Claude subscription — no API key."})
+                        "error": "Ask is unavailable. Check CORTEX_CLAUDE_BIN and provider costs."})
                 hits = _search(query, k, hybrid=True)
                 ctx = "\n\n".join(
                     f"[{i+1}] {h.path}" + (f" › {h.heading}" if h.heading else "") + f"\n{h.text}"
@@ -270,6 +271,7 @@ class _Handler(BaseHTTPRequestHandler):
                 except claude.ClaudeError:
                     self._send(200, {"answer": None, "sources": _hits(hits), "error": "generation failed"})
             elif u.path == "/related":
+                config.require("semantic")
                 path = data.get("path") or ""
                 k = int(data.get("k", 8))
                 text = vault.read_any(path)

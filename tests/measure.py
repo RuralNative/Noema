@@ -127,20 +127,34 @@ def measure(n):
     cases = fixture(n)
     calls.clear()
     report = timed("build", lambda: index.build(quiet=True))
-    assert not report["failed"], report
+    if report["failed"] or not report.get("complete", True):
+        raise AssertionError(report)
     (config.VAULT_PATH / "Old.md").unlink()
     (config.VAULT_PATH / "Changed.md").write_text("updatedtoken\n")
     config.IGNORE_GLOBS.append("Private/**")
     results = {"files": n, "chunks": report["index"]["chunks"], "build_calls": dict(calls)}
+    scratch = config.VAULT_PATH / "Scratch.md"
+
+    def append(prefix):
+        v = version_of(scratch.read_bytes())
+        timed(prefix+"write", lambda: vault.append_note(scratch.name, "check\n", expected_version=v))
+
+    def edit_index(prefix):
+        db = timed(prefix+"open", store.connect)
+        try:
+            result = timed(prefix+"edit_index", lambda: index.index_file_report(db, scratch))
+            if result.status != "indexed":
+                raise AssertionError(result)
+        finally:
+            timed(prefix+"close", db.close)
+
     for i in range(REPS+1):
         prefix = "warm_" if i else "first_"
         timed(prefix+"read", lambda: vault.read_range("Archive.md", 1000, 1003))
         timed(prefix+"outline", lambda: vault.outline("Archive.md", 10))
         timed(prefix+"status", lambda: index.index_status("Scratch.md"))
-        v = version_of((config.VAULT_PATH/"Scratch.md").read_bytes())
-        timed(prefix+"write", lambda: vault.append_note("Scratch.md", "check\n", expected_version=v))
-        with opendb() as db:
-            timed(prefix+"edit_index", lambda: index.index_file_report(db, config.VAULT_PATH/"Scratch.md"))
+        append(prefix)
+        timed(prefix+"index_cycle", lambda: edit_index(prefix))
         timed(prefix+"literal", lambda: vault.search_text("Prism checksum", k=K))
 
     def manual(q):
@@ -194,6 +208,15 @@ def measure(n):
         calls.clear()
         scores = {q: grade(context(q), expected) for q, expected in challenge}
         results[name]["challenge"] = dict(cases=scores, quality=quality(scores), provider_calls=dict(calls))
+    # Keep the original order above. Isolate durable appends only after grading.
+    if n == 800:
+        def scan_then_append():
+            vault.search_text("Prism checksum", k=K)
+            append("post_scan_")
+
+        for _ in range(REPS):
+            append("direct_")
+            timed("scan_then_write", scan_then_append)
     config.IGNORE_GLOBS.pop()
     results["ms"] = {key: dict(median=statistics.median(v), p95=sorted(v)[math.ceil(.95*len(v))-1],
                                raw=v) for key, v in times.items()}

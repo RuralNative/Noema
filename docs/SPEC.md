@@ -192,7 +192,7 @@ are flagged, and `folder`/`k` behave as before.
 
 ## 4. Safe participating writes
 
-`write_note`, `append_note`, `patch_note`, `set_property` (MCP) take an optional `expected_version`. HTTP write and append default to `absent`. Move and delete also accept a source version.
+`write_note`, `append_note`, `patch_note` and `set_property` (MCP) take an optional `expected_version`. HTTP write and append default to `absent`. Move and delete also accept a source version. Template creation defaults to refusing existing files. For a template update, pass `overwrite=True` and the target's `expected_version`. Omitting the version on an explicit overwrite retains unconditional legacy behavior.
 
 | value | meaning |
 |---|---|
@@ -456,7 +456,8 @@ slug precedence resolves `#x-1` to the second "X".
 ## API compatibility
 
 All 37 MCP tool names remain. New capabilities gate effects even if a tool
-is advertised. HTTP starts independently, requires JSON for JSON mutations,
+is advertised. Disabled semantic searches are refused before opening or
+migrating an index. HTTP starts independently, requires JSON for JSON mutations,
 and bounds bodies at 8 MiB. A version conflict returns 409. The HTTP note
 response includes a source version. Inherited clients should migrate to
 create-only capture and versioned edits. Graph overview omits automatic

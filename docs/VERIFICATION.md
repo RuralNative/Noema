@@ -38,6 +38,15 @@ p95 separately. At seven samples the tail is the maximum. Retrieval/context
 timing pools 15 requests per pass. The context measurement repeats retrieval
 and includes packing plus the strict host callback. No answer is generated.
 
+The mixed loop ends with a literal scan. Its next append follows another
+read, outline and status check. Filesystem sync waits can move between those
+operations. At 800 files, after grading, compare seven direct durable appends
+with seven immediately following a scan. Report the scan plus append as well.
+For each mixed edit, compare `index_cycle` (open through close) alongside
+`open`, `edit_index` and `close`. The first SQLite write can move between
+these phases when initialization changes. Compare per-trial totals directly
+instead of summing medians.
+
 The baseline uses the existing manual hybrid query with a measurement-only
 wrapper packing complete hits. There was no automatic endpoint on that
 revision. The same manual comparison remains alongside automatic dispatch.

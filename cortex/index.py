@@ -30,7 +30,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import config, embed, extract, store, vault
+from . import config, embed, extract, markdown, store, vault
 from .chunk import chunk_markdown, chunk_text, chunker_signature
 from .markdown import version_of
 
@@ -213,15 +213,16 @@ def index_file_report(db, path: Path, *, force: bool = False, reuse: bool = True
                 store.touch_file(db, pid, st.st_mtime, st.st_size)   # same bytes, new stat
             return FileResult(UNCHANGED, chunks=rec["chunks"])
         text = extract.extract_text(path, data)
-        chunks = chunk_markdown(pid, text) if md else chunk_text(pid, text)
+        structure = markdown.parse(text) if md else None
+        chunks = chunk_markdown(pid, text, structure=structure) if md else chunk_text(pid, text)
         catalog = None
-        if md and not Path(pid).is_absolute():
+        if structure is not None and not Path(pid).is_absolute():
             props, _ = vault.split_frontmatter(text)
             props = {str(key): value for key, value in props.items()}
             catalog = (path.stem, json.dumps(props, default=str, ensure_ascii=False),
                        json.dumps({c.heading: c.chunk_index for c in reversed(chunks) if c.heading},
                                   ensure_ascii=False),
-                       json.dumps(vault._wiki_targets(text)))
+                       json.dumps(vault._wiki_targets(structure)))
         inputs = [embed.document_input(c.heading, c.text) for c in chunks]
         # Unknown model digest: no key is stored and nothing is reused, now or later.
         keys = [embed.document_key(identity, sig, i) if verifiable and identity != "lexical" else None for i in inputs]
@@ -456,6 +457,7 @@ def index_status(path: str = "", limit: int = 50) -> dict:
 
 def search(query: str, k: int) -> None:
     from contextlib import closing
+    config.require("semantic")
     with closing(store.connect()) as db:
         hits = store.search(db, embed.embed_query(query), k)
     for h in hits:

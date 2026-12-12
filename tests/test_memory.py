@@ -117,6 +117,21 @@ class MemoryTests(unittest.TestCase):
         with self.assertRaises(vault.VersionConflict):
             vault.move_note("n.md", "new.md", expected_version=stale)
 
+    def test_template_overwrite_checks_target_version(self):
+        from cortex import server
+        self.note("Starter.md", "# {{topic}}\n")
+        target = self.note("Draft.md", "edited")
+        def render(version):
+            return json.loads(server.create_from_template(
+                "Starter.md", "Draft.md", '{"topic":"Rain"}', overwrite=True,
+                expected_version=version))
+        self.assertEqual(render(markdown.version_of(b"old"))["error"], "version_conflict")
+        self.assertEqual(target.read_text(), "edited")
+        self.assertFalse((self.root/config.TRASH_DIR).exists())
+        result = render(markdown.version_of(target.read_bytes()))
+        self.assertEqual(target.read_text(), "# Rain\n")
+        self.assertEqual(result["version"], markdown.version_of(target.read_bytes()))
+
     def test_missing_root_preserves_snapshot(self):
         self.note("n.md", "one")
         self.build()
@@ -355,6 +370,44 @@ client.dispatch(sys.argv[2], lambda q,c: print(json.dumps([history,q,c])))
             send.assert_not_called()
             self.assertFalse(self.calls)
 
+    def test_read_profile_does_not_initialize_index_on_denied_search(self):
+        from cortex import http_api, research, server
+        self.note("Plan.md", "---\nproject: Kite\n---\n# Tasks\nCheck wind\n")
+        with patch.object(config, "CAPABILITIES", {"http"}):
+            self.assertIn("Check wind", server.get_note("Plan.md"))
+            self.assertIn("Plan.md", server.search_text("wind"))
+            for search, args in (
+                (server.semantic_search, ("wind",)), (server.hybrid_search, ("wind",)),
+                (server.related_notes, ("Plan.md",)), (server.search_filtered, ("wind", "project")),
+                (research.suggest_links, ("Plan.md",)), (http_api._search, ("wind", 1)),
+                (index.search, ("wind", 1)),
+            ):
+                with self.subTest(search=search), patch.object(config, "DB_PATH", self.tmp/search.__name__):
+                    with self.assertRaises(PermissionError):
+                        search(*args)
+                    self.assertFalse(config.DB_PATH.exists())
+            self.assertFalse(self.calls)
+
+    def test_http_read_contract(self):
+        from cortex.http_api import _Handler
+        p = self.note("Plan.md", "First\r\nSecond\r\n")
+        handler = object.__new__(_Handler)
+        handler.headers = {"Host": "127.0.0.1:8788"}
+        replies = []
+        handler._send = lambda code, data: replies.append((code, data))
+        with patch.object(config, "CAPABILITIES", {"http"}):
+            for route in ("/health", "/note?path=Plan.md", "/note?path=Plan.md&start=2", "/graph"):
+                handler.path = route
+                handler.do_GET()
+        self.assertEqual([status for status, _ in replies], [200, 200, 200, 403])
+        health, note, page, _ = [body for _, body in replies]
+        self.assertEqual(health["capabilities"], ["http"])
+        self.assertNotIn("db", health)
+        self.assertEqual((note["path"], note["content"]), (p.name, p.read_bytes().decode()))
+        self.assertEqual(note["version"], markdown.version_of(p.read_bytes()))
+        self.assertEqual((page["content"], page["version"]), ("Second\r\n", note["version"]))
+        self.assertFalse(self.calls)
+
     def test_http_mutations_are_explicit(self):
         from cortex.http_api import _Handler
         from email.message import Message
@@ -401,6 +454,31 @@ client.dispatch(sys.argv[2], lambda q,c: print(json.dumps([history,q,c])))
             db.commit()
         self.assertNotEqual(index.index_status("old.md")["state"], "fresh")
         self.assertEqual(self.build()["indexed"], 1)
+
+    def test_one_structure_per_indexed_revision(self):
+        p = self.note("Journal.md", "# Day\nstart\n")
+        self.build()
+        p.write_text("# Day\n[[Plan]]\n## Night\n```\n[[Example]]\n```\n")
+        with opendb() as db, patch.object(markdown, "parse", wraps=markdown.parse) as parse, \
+                patch.object(chunk, "parse", parse), patch.object(vault, "parse_structure", parse):
+            self.assertEqual(index.index_file_report(db, p).status, "indexed")
+            headings, links_json = db.execute("SELECT headings,links FROM catalog").fetchone()
+            self.assertEqual(json.loads(headings), {"Day": 0, "Day > Night": 1})
+            self.assertEqual(json.loads(links_json), ["Plan"])
+            parse.assert_called_once()
+
+    def test_chunk_changes_invalidate_once_per_snapshot(self):
+        p = self.note("Journal.md", "# Day\nstart\n## Night\nend\n")
+        self.build()
+        with opendb() as db:
+            db.execute("CREATE TEMP TABLE updates (signature TEXT)")
+            db.execute("CREATE TEMP TRIGGER count_invalidations AFTER UPDATE OF signature ON files "
+                       "BEGIN INSERT INTO updates VALUES (new.signature); END")
+            db.execute("DELETE FROM chunks WHERE path=?", (p.name,))
+            self.assertIsNone(store.file_record(db, p.name)["signature"])
+            self.assertEqual(db.execute("SELECT * FROM updates").fetchall(), [(None,)])
+            db.rollback()
+            self.assertTrue(store.file_record(db, p.name)["signature"])
 
     def test_incremental_catalog_and_changed_alias(self):
         from cortex.recall import Client

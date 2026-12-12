@@ -165,7 +165,7 @@ def _initialize(db):
         ("mode", "semantic" if "semantic" in config.CAPABILITIES else "lexical")])
     for event, ref in (("INSERT", "new"), ("DELETE", "old"), ("UPDATE", "old")):
         db.execute(f"CREATE TRIGGER invalidate_{event} AFTER {event} ON chunks BEGIN "
-                   f"UPDATE files SET signature=NULL WHERE path={ref}.path; END")
+                   f"UPDATE files SET signature=NULL WHERE path={ref}.path AND signature IS NOT NULL; END")
 
 
 def _migrate(db: sqlite3.Connection) -> None:
