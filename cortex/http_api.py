@@ -1,3 +1,6 @@
+# Modified 2026 by the RuralNative/cortex contributors (see NOTICE, CHANGELOG.md):
+# bounded /note ranges, /outline, /index_status, /links, versioned writes (409).
+# Original: Gustav-Proxi/cortex, Apache License 2.0.
 """Tiny local JSON HTTP API over the Cortex engine.
 
 The stdio MCP server is the door for Claude. This is the *other* door: a plain
@@ -11,9 +14,14 @@ Endpoints:
   POST /search   {query,k}       -> [{path,heading,text,score}]
   POST /related  {path,k}        -> [{...}]
   GET  /note?path=...            -> {path, content}
+  GET  /note?path=&start=&end=&max_chars=&version=  -> bounded range (see get_note_range)
+  GET  /outline?path=&max_headings=&max_depth=      -> heading outline
+  GET  /index_status?path=&limit=                   -> freshness report
+  GET  /links?path=&folder=&limit=                  -> dry-run link check
   GET  /list?folder=&limit=      -> [paths]
-  POST /write   {path,content,overwrite} -> {path, action, bytes}
-  POST /append  {path,content}   -> {path, action, bytes}
+  POST /write   {path,content,overwrite,expected_version} -> {path, action, bytes, version}
+  POST /append  {path,content,expected_version}           -> {path, action, bytes, version}
+  A stale expected_version gets HTTP 409 {error: "version_conflict", ...}.
 """
 from __future__ import annotations
 
@@ -24,7 +32,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs
 
-from . import claude, config, embed, graphintel, store, vault
+from . import claude, config, embed, graphintel, index, links, store, vault
 
 # The local web UI ("Cortex Desktop", browser-served) lives here and is served
 # same-origin with the API below, so the UI's fetches need no CORS relaxation.
@@ -103,7 +111,23 @@ class _Handler(BaseHTTPRequestHandler):
                 self._send(200, {"ok": True, **store.stats(store.connect())})
             elif u.path == "/note":
                 path = (q.get("path") or [""])[0]
-                self._send(200, {"path": path, "content": vault.read_any(path)})
+                if any(k in q for k in ("start", "end", "max_chars", "version")):
+                    self._send(200, vault.read_range(
+                        path, int((q.get("start") or ["1"])[0]), int((q.get("end") or ["0"])[0]),
+                        int((q.get("max_chars") or ["0"])[0]), (q.get("version") or [""])[0]))
+                else:
+                    self._send(200, {"path": path, "content": vault.read_any(path)})
+            elif u.path == "/outline":
+                self._send(200, vault.outline((q.get("path") or [""])[0],
+                                              int((q.get("max_headings") or ["0"])[0]),
+                                              int((q.get("max_depth") or ["0"])[0])))
+            elif u.path == "/index_status":
+                self._send(200, index.index_status((q.get("path") or [""])[0],
+                                                   int((q.get("limit") or ["50"])[0])))
+            elif u.path == "/links":
+                self._send(200, links.check_links((q.get("path") or [""])[0] or None,
+                                                  (q.get("folder") or [""])[0] or None,
+                                                  int((q.get("limit") or ["200"])[0])))
             elif u.path == "/list":
                 folder = (q.get("folder") or [""])[0] or None
                 limit = int((q.get("limit") or ["0"])[0]) or None
@@ -141,6 +165,10 @@ class _Handler(BaseHTTPRequestHandler):
                 self._serve_file(vault.resolve_readable((q.get("path") or [""])[0]))
             else:
                 self._serve_static(u.path)
+        except vault.VersionConflict as e:
+            self._send(409, e.to_dict())
+        except vault.BoundTooSmall as e:
+            self._send(400, e.to_dict())
         except vault.VaultError as e:
             self._send(400, {"error": str(e)})
         except Exception as e:  # noqa: BLE001 — surface any engine error as JSON
@@ -244,13 +272,17 @@ class _Handler(BaseHTTPRequestHandler):
                 path = data.get("path") or ""
                 content = data.get("content", "")
                 overwrite = bool(data.get("overwrite", True))
-                self._send(200, vault.write_note(path, content, overwrite))
+                self._send(200, vault.write_note(path, content, overwrite,
+                                                 data.get("expected_version") or ""))
             elif u.path == "/append":
                 path = data.get("path") or ""
                 content = data.get("content", "")
-                self._send(200, vault.append_note(path, content))
+                self._send(200, vault.append_note(path, content,
+                                                  data.get("expected_version") or ""))
             else:
                 self._send(404, {"error": "not found"})
+        except vault.VersionConflict as e:
+            self._send(409, e.to_dict())
         except vault.VaultError as e:
             self._send(400, {"error": str(e)})
         except Exception as e:  # noqa: BLE001

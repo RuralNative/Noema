@@ -1,3 +1,6 @@
+# Modified 2026 by the RuralNative/cortex contributors (see NOTICE, CHANGELOG.md):
+# new read/outline/status/link tools, versioned writes, quiet reindex.
+# Original: Gustav-Proxi/cortex, Apache License 2.0.
 """Cortex MCP server (FastMCP, stdio) — the single in-house brain.
 
 One local process that gives any MCP client (Claude Code / desktop) the whole
@@ -18,16 +21,33 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
+from contextlib import contextmanager
+from pathlib import Path
 
 from mcp.server.fastmcp import FastMCP
 
-from . import config, embed, graphintel, index, papers, research, store, vault
+from . import config, embed, graphintel, index, links, papers, research, store, vault
 
 mcp = FastMCP("cortex")
 
 
 # --- formatting helpers ------------------------------------------------------
+
+def _freshness(h) -> str:
+    """Semantic hits come from the indexed snapshot, not the current file. Flag
+    hits whose source changed (or vanished) since it was embedded."""
+    try:
+        full = Path(h.path) if os.path.isabs(h.path) else config.VAULT_PATH / h.path
+        if not full.exists():
+            return "  [indexed snapshot; source missing]"
+        if h.mtime is not None and full.stat().st_mtime != h.mtime:
+            return "  [indexed snapshot; source changed since indexing]"
+    except OSError:
+        return ""
+    return ""
+
 
 def _fmt_hits(hits) -> str:
     if not hits:
@@ -35,7 +55,7 @@ def _fmt_hits(hits) -> str:
     out = []
     for h in hits:
         loc = h.path + (f"  ›  {h.heading}" if h.heading else "")
-        out.append(f"### [{h.score:.3f}] {loc}\n{' '.join(h.text.split())}")
+        out.append(f"### [{h.score:.3f}] {loc}{_freshness(h)}\n{' '.join(h.text.split())}")
     return "\n\n".join(out)
 
 
@@ -62,8 +82,19 @@ def _safe(fn, *a, **kw) -> str:
     """Run a vault op, turning VaultError into a clean client-facing message."""
     try:
         return _json(fn(*a, **kw))
+    except (vault.VersionConflict, vault.BoundTooSmall) as e:
+        return _json(e.to_dict())
     except vault.VaultError as e:
         return f"Error: {e}"
+
+
+@contextmanager
+def _db():
+    db = store.connect()
+    try:
+        yield db
+    finally:
+        db.close()
 
 
 # ============================================================================
@@ -78,8 +109,8 @@ def semantic_search(query: str, k: int = 8) -> str:
     "notes about hallucination" — where the wording won't match literally.
     Returns ranked passages with path, heading breadcrumb and similarity score.
     """
-    db = store.connect()
-    return _fmt_hits(store.search(db, embed.embed_query(query), k))
+    with _db() as db:
+        return _fmt_hits(store.search(db, embed.embed_query(query), k))
 
 
 @mcp.tool()
@@ -93,8 +124,8 @@ def related_notes(path: str, k: int = 8) -> str:
         text = vault.read_any(path)
     except vault.VaultError as e:
         return f"Error: {e}"
-    db = store.connect()
-    hits = [h for h in store.search(db, embed.embed_query(text[:4000]), k + 6) if h.path != path]
+    with _db() as db:
+        hits = [h for h in store.search(db, embed.embed_query(text[:4000]), k + 6) if h.path != path]
     return _fmt_hits(hits[:k])
 
 
@@ -104,11 +135,16 @@ def search_text(query: str, regex: bool = False, case_sensitive: bool = False,
     """Literal or regex grep across vault markdown (exact strings, not meaning).
 
     Use when you need precise matches — a function name, an exact phrase, a date.
-    Returns up to `k` path:line hits. Scope to a subfolder with `folder`.
+    Returns up to `k` path:line hits. Scope to a subfolder with `folder`. Each hit
+    also carries its enclosing heading breadcrumb + heading line and the file
+    `version`, all read from the current file (source="file"), not the index.
     """
-    hits = vault.search_text(query, regex=regex, case_sensitive=case_sensitive,
-                             folder=folder or None, k=k)
-    return _json([{"path": h.path, "line": h.line, "text": h.text} for h in hits])
+    try:
+        hits = vault.search_text(query, regex=regex, case_sensitive=case_sensitive,
+                                 folder=folder or None, k=k)
+    except (vault.VaultError, re.error) as e:
+        return f"Error: {e}"
+    return _json([h.to_dict() for h in hits])
 
 
 @mcp.tool()
@@ -149,10 +185,35 @@ def get_note(path: str) -> str:
 
 
 @mcp.tool()
-def get_section(path: str, heading: str) -> str:
-    """Just the body under a given heading in a note (case-insensitive match)."""
+def get_note_range(path: str, start_line: int = 1, end_line: int = 0, max_chars: int = 0,
+                   expected_version: str = "") -> str:
+    """Bounded read: whole lines start_line..end_line (1-based, inclusive; 0 = to
+    the end), stopping before `max_chars` would be exceeded (0 = no size cap).
+    Returns JSON with content, version, total_lines/total_chars, the returned
+    end_line, truncated/truncated_by and next_start_line to continue. Pass the
+    returned version as expected_version when continuing, to refuse mixing two
+    versions of a file. Never skips or splits lines: if the first requested line
+    alone exceeds max_chars, returns {"error": "bound_too_small",
+    "required_max_chars": N} with no content — retry with a larger bound."""
+    return _safe(vault.read_range, path, start_line, end_line, max_chars, expected_version)
+
+
+@mcp.tool()
+def get_outline(path: str, max_headings: int = 0, max_depth: int = 0) -> str:
+    """Heading outline of a note: level, title, breadcrumb path, ordinal,
+    occurrence (for duplicates), anchor slug, start/body_end/end line and section
+    size. Headings in code fences/frontmatter are excluded. Bound it with
+    max_headings (0 = all) and max_depth (keep levels <= N)."""
+    return _safe(vault.outline, path, max_headings, max_depth)
+
+
+@mcp.tool()
+def get_section(path: str, heading: str, occurrence: int = 0) -> str:
+    """Just the body under a given heading in a note (case-insensitive match).
+    `heading` may be a title or an 'A > B' breadcrumb; `occurrence` picks the
+    Nth duplicate (default the first)."""
     try:
-        return vault.get_section(path, heading)
+        return vault.get_section(path, heading, occurrence)
     except vault.VaultError as e:
         return f"Error: {e}"
 
@@ -182,7 +243,8 @@ def vault_stats() -> str:
     """Counts: notes, folders, total bytes, vault path — plus index stats."""
     s = vault.vault_stats()
     try:
-        s["index"] = store.stats(store.connect())
+        with _db() as db:
+            s["index"] = store.stats(db)
     except Exception as e:  # index optional / Ollama down
         s["index"] = f"unavailable: {e}"
     return _json(s)
@@ -192,31 +254,44 @@ def vault_stats() -> str:
 # Write & manage  (the watcher reindexes anything written here within ~2s)
 # ============================================================================
 
+# expected_version (all write tools): "" = unconditional (legacy behaviour);
+# "absent" = create-only; "sha256:…" (from get_note_range / get_outline /
+# search_text / a previous write) = write only if the note is still exactly that
+# version. On mismatch nothing is written and a JSON version_conflict with the
+# current_version is returned. Cortex serialises its own writers per note; it
+# cannot lock other editors (e.g. Obsidian) that write the file directly.
+
 @mcp.tool()
-def write_note(path: str, content: str, overwrite: bool = True) -> str:
+def write_note(path: str, content: str, overwrite: bool = True,
+               expected_version: str = "") -> str:
     """Create or overwrite a note with `content`. Makes parent folders. Set
-    overwrite=False to refuse clobbering an existing note."""
-    return _safe(vault.write_note, path, content, overwrite)
+    overwrite=False to refuse clobbering an existing note. Optional
+    expected_version ("absent" or "sha256:…") refuses stale writes."""
+    return _safe(vault.write_note, path, content, overwrite, expected_version)
 
 
 @mcp.tool()
-def append_note(path: str, content: str) -> str:
-    """Append `content` to a note (creating it if absent), with a clean newline."""
-    return _safe(vault.append_note, path, content)
+def append_note(path: str, content: str, expected_version: str = "") -> str:
+    """Append `content` to a note (creating it if absent), with a clean newline.
+    Optional expected_version refuses stale writes."""
+    return _safe(vault.append_note, path, content, expected_version)
 
 
 @mcp.tool()
-def patch_note(path: str, heading: str, content: str, mode: str = "append") -> str:
+def patch_note(path: str, heading: str, content: str, mode: str = "append",
+               expected_version: str = "", occurrence: int = 0) -> str:
     """Insert `content` under an ATX `heading`. mode: append | prepend | replace.
-    Creates the heading at end-of-file if it doesn't exist."""
-    return _safe(vault.patch_section, path, heading, content, mode)
+    Creates the heading at end-of-file if it doesn't exist. `occurrence` picks
+    among duplicate headings; optional expected_version refuses stale writes."""
+    return _safe(vault.patch_section, path, heading, content, mode, expected_version, occurrence)
 
 
 @mcp.tool()
-def set_property(path: str, key: str, value: str) -> str:
+def set_property(path: str, key: str, value: str, expected_version: str = "") -> str:
     """Set one frontmatter property (creating the YAML block if needed). Values
-    are lightly typed: true/false→bool, integers→int, "a, b"→list, else string."""
-    return _safe(vault.set_frontmatter, path, key, _coerce(value))
+    are lightly typed: true/false→bool, integers→int, "a, b"→list, else string.
+    Optional expected_version refuses stale writes."""
+    return _safe(vault.set_frontmatter, path, key, _coerce(value), expected_version)
 
 
 @mcp.tool()
@@ -268,8 +343,9 @@ def search_filtered(query: str, field: str, value: str = "", k: int = 8) -> str:
     allowed = set(vault.search_frontmatter(field, value or None))
     if not allowed:
         return f"No notes with {field}={value or '(any)'}."
-    db = store.connect()
-    hits = [h for h in store.search(db, embed.embed_query(query), max(k * 6, 30)) if h.path in allowed]
+    with _db() as db:
+        hits = [h for h in store.search(db, embed.embed_query(query), max(k * 6, 30))
+                if h.path in allowed]
     return _fmt_hits(hits[:k])
 
 
@@ -277,8 +353,8 @@ def search_filtered(query: str, field: str, value: str = "", k: int = 8) -> str:
 def hybrid_search(query: str, k: int = 8) -> str:
     """Hybrid keyword + semantic search (BM25 ⊕ vector, rank-fused). Beats pure
     semantic when exact terms matter — a method name, an acronym, a file name."""
-    db = store.connect()
-    return _fmt_hits(store.search_hybrid(db, query, embed.embed_query(query), k))
+    with _db() as db:
+        return _fmt_hits(store.search_hybrid(db, query, embed.embed_query(query), k))
 
 
 @mcp.tool()
@@ -356,9 +432,34 @@ def graph_export(fmt: str = "mermaid") -> str:
 @mcp.tool()
 def reindex() -> str:
     """Re-embed notes changed since the last index (incremental, fast). The
-    watcher normally does this automatically; call this to force a refresh."""
-    index.build(full=False)
-    return _json(store.stats(store.connect()))
+    watcher normally does this automatically; call this to force a refresh.
+    Returns index stats plus this run's per-state counts (indexed / unchanged /
+    failed / changed_during_run / pruned, chunks embedded vs reused)."""
+    # quiet: build's progress lines must never reach stdout in stdio mode.
+    run = index.build(full=False, quiet=True)
+    with _db() as db:
+        out = dict(store.stats(db))
+    out["run"] = {k: v for k, v in run.items() if k != "index"}
+    return _json(out)
+
+
+@mcp.tool()
+def index_status(path: str = "", limit: int = 50) -> str:
+    """Source/index freshness: files on disk vs committed snapshots, per-state
+    counts (fresh, dirty, not_indexed, failed, changed_during_run, orphaned,
+    legacy), coverage, and up to `limit` files needing attention. Pass `path`
+    for one file. A point-in-time check — notes edited continuously may change
+    again right after."""
+    return _safe(index.index_status, path, limit)
+
+
+@mcp.tool()
+def check_links(path: str = "", folder: str = "", limit: int = 200) -> str:
+    """Dry-run link check for one note, a folder, or the whole vault: wikilinks,
+    embeds and relative markdown links, including #heading / #A#B / #^block
+    anchors. Reports missing, ambiguous and vault-escaping targets and missing or
+    duplicate anchors. Never edits, moves or deletes anything."""
+    return _safe(links.check_links, path or None, folder or None, limit)
 
 
 @mcp.tool()
