@@ -1,0 +1,182 @@
+# Copyright 2026 the RuralNative/cortex contributors.
+# Licensed under the Apache License, Version 2.0 (see LICENSE and NOTICE).
+"""Line-accurate markdown structure: frontmatter span, fenced code, ATX headings.
+
+One parser shared by the outline, bounded-read, literal-search-context and
+link-check features, so they all agree on what is (and isn't) a heading:
+
+  * Line numbers are 1-based over the WHOLE file as `str.splitlines()` sees it
+    (frontmatter included) — the same numbering `search_text` has always used.
+  * A leading `---` … `---` (or `...`) block is frontmatter; nothing inside it
+    is a heading.
+  * Lines inside fenced code (``` or ~~~, 3+ chars, closed by a fence of the
+    same char and at least the same length) are never headings or links. An
+    unclosed fence runs to end of file, as in CommonMark.
+  * An ATX heading is 0-3 spaces, 1-6 `#`, then whitespace or end of line. A
+    closing run of `#` is stripped. Setext headings are not recognised.
+  * Titles are kept verbatim (Unicode untouched); comparisons use `fold()`
+    (NFC + casefold), so "Café" matches "CAFÉ" regardless of composition.
+
+Duplicate headings are addressed deterministically by `ordinal` (1-based
+document order, unique) and `occurrence` (1-based among headings with the same
+breadcrumb path). `anchor` is a GitHub-style slug, made unique with `-1`,
+`-2`, … in document order, for markdown `[x](note.md#anchor)` links.
+"""
+from __future__ import annotations
+
+import hashlib
+import re
+import unicodedata
+from dataclasses import dataclass, field
+
+_ATX = re.compile(r"^ {0,3}(#{1,6})(?:[ \t]+(.*?))?[ \t]*$")
+_CLOSING_HASHES = re.compile(r"(?:^|[ \t]+)#+[ \t]*$")
+_FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+
+
+def version_of(data: bytes) -> str:
+    """Content version of a file: a hash of its exact bytes. The optimistic
+    concurrency token for bounded reads and participating writes."""
+    return "sha256:" + hashlib.sha256(data).hexdigest()
+
+
+def fold(s: str) -> str:
+    """Case- and normalisation-insensitive key for comparing heading text."""
+    return unicodedata.normalize("NFC", s).casefold().strip()
+
+
+def slugify(title: str) -> str:
+    """GitHub-style anchor slug: lowercase, drop punctuation except `-`/`_`,
+    spaces to `-`. Unicode letters and digits are kept."""
+    s = unicodedata.normalize("NFC", title).strip().lower()
+    s = "".join(ch for ch in s if ch.isalnum() or ch in " -_")
+    return s.replace(" ", "-")
+
+
+@dataclass
+class Heading:
+    ordinal: int            # 1-based, document order, unique
+    level: int              # 1-6
+    title: str
+    path: list[str]         # breadcrumb titles, outermost first, ending with title
+    occurrence: int         # 1-based among headings with an identical path
+    anchor: str             # de-duplicated GitHub-style slug
+    line: int               # the heading's own line
+    body_end_line: int      # last line before the next heading of ANY level
+    end_line: int           # last line of the section incl. sub-sections
+    chars: int = 0          # characters from the heading line to end_line
+
+    @property
+    def breadcrumb(self) -> str:
+        return " > ".join(self.path)
+
+    def to_dict(self) -> dict:
+        return {
+            "ordinal": self.ordinal, "level": self.level, "title": self.title,
+            "path": self.path, "breadcrumb": self.breadcrumb,
+            "occurrence": self.occurrence, "anchor": self.anchor,
+            "start_line": self.line, "body_end_line": self.body_end_line,
+            "end_line": self.end_line, "lines": self.end_line - self.line + 1,
+            "chars": self.chars,
+        }
+
+
+@dataclass
+class Structure:
+    lines: list[str]
+    frontmatter: tuple[int, int] | None          # (start_line, end_line)
+    code_lines: set[int] = field(default_factory=set)
+    headings: list[Heading] = field(default_factory=list)
+
+    def in_frontmatter(self, line: int) -> bool:
+        return bool(self.frontmatter) and self.frontmatter[0] <= line <= self.frontmatter[1]
+
+    def heading_at(self, line: int) -> Heading | None:
+        """Innermost heading whose section contains `line` (None in the
+        preamble or frontmatter)."""
+        best = None
+        for h in self.headings:
+            if h.line > line:
+                break
+            if h.end_line >= line:
+                best = h
+        return best
+
+    def find(self, title: str) -> list[Heading]:
+        """Headings whose title equals `title` (case/normalisation-insensitive),
+        or whose full breadcrumb equals it when `title` contains ' > '."""
+        want = fold(title)
+        if " > " in title:
+            return [h for h in self.headings if fold(h.breadcrumb) == want]
+        return [h for h in self.headings if fold(h.title) == want]
+
+
+def parse(text: str) -> Structure:
+    lines = text.splitlines()
+    n = len(lines)
+    fm = None
+    i = 0
+    if n and lines[0].rstrip() == "---":
+        for j in range(1, n):
+            if lines[j].rstrip() in ("---", "..."):
+                fm = (1, j + 1)
+                i = j + 1
+                break
+
+    code: set[int] = set()
+    raw: list[tuple[int, int, str]] = []          # (line, level, title)
+    fence: tuple[str, int] | None = None
+    while i < n:
+        ln = i + 1
+        line = lines[i]
+        m = _FENCE.match(line)
+        if fence is not None:
+            code.add(ln)
+            if (m and m.group(1)[0] == fence[0] and len(m.group(1)) >= fence[1]
+                    and not m.group(2).strip()):
+                fence = None
+        elif m and not (m.group(1)[0] == "`" and "`" in m.group(2)):
+            fence = (m.group(1)[0], len(m.group(1)))
+            code.add(ln)
+        else:
+            h = _ATX.match(line)
+            if h:
+                title = _CLOSING_HASHES.sub("", h.group(2) or "").strip()
+                raw.append((ln, len(h.group(1)), title))
+        i += 1
+
+    headings: list[Heading] = []
+    stack: list[tuple[int, str]] = []
+    seen_paths: dict[tuple, int] = {}
+    used_slugs: set[str] = set()
+    slug_counts: dict[str, int] = {}
+    for k, (ln, level, title) in enumerate(raw):
+        while stack and stack[-1][0] >= level:
+            stack.pop()
+        stack.append((level, title))
+        path = [t for _, t in stack]
+        key = tuple(fold(p) for p in path)
+        seen_paths[key] = seen_paths.get(key, 0) + 1
+        # Unique even when a title collides with an earlier suffix ("X", "X",
+        # "X-1" -> x, x-1, x-1-1), as GitHub's slugger does.
+        base = anchor = slugify(title)
+        if anchor in used_slugs:
+            suffix = slug_counts.get(base, 0)
+            while anchor in used_slugs:
+                suffix += 1
+                anchor = f"{base}-{suffix}"
+            slug_counts[base] = suffix
+        used_slugs.add(anchor)
+        body_end = raw[k + 1][0] - 1 if k + 1 < len(raw) else n
+        end = n
+        for ln2, lvl2, _ in raw[k + 1:]:
+            if lvl2 <= level:
+                end = ln2 - 1
+                break
+        headings.append(Heading(
+            ordinal=k + 1, level=level, title=title, path=path,
+            occurrence=seen_paths[key], anchor=anchor,
+            line=ln, body_end_line=body_end, end_line=end,
+            chars=sum(len(lines[x]) + 1 for x in range(ln - 1, end)),
+        ))
+    return Structure(lines=lines, frontmatter=fm, code_lines=code, headings=headings)

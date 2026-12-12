@@ -1,3 +1,6 @@
+# Modified 2026 by the RuralNative/cortex contributors (see NOTICE, CHANGELOG.md):
+# per-file outcomes, per-batch model identity, privacy-safe logs.
+# Original: Gustav-Proxi/cortex, Apache License 2.0.
 """File watcher — keeps the index in sync as you edit the vault.
 
 Debounces rapid saves (Obsidian writes a file several times in a burst) and
@@ -16,7 +19,7 @@ from pathlib import Path
 from watchdog.events import FileSystemEventHandler
 from watchdog.observers import Observer
 
-from . import config, http_api, index, store
+from . import config, embed, http_api, index, store
 
 
 class _Handler(FileSystemEventHandler):
@@ -33,7 +36,8 @@ class _Handler(FileSystemEventHandler):
         try:
             super().dispatch(event)
         except Exception as e:
-            print(f"! watch error on {getattr(event, 'src_path', '?')}: {e}")
+            print(f"! watch error: {type(e).__name__}"
+                  + (f" on {getattr(event, 'src_path', '?')}" if config.LOG_PATHS else ""))
 
     def _touch(self, src: str) -> None:
         if not src.endswith(".md"):
@@ -60,9 +64,9 @@ class _Handler(FileSystemEventHandler):
             return
         db = store.connect()
         try:
-            store.delete_path(db, rel)
+            store.forget_file(db, rel)
             db.commit()
-            print(f"pruned {rel}")
+            print(f"pruned 1 file{index._label(rel)}")
         finally:
             db.close()
 
@@ -99,16 +103,28 @@ class _Handler(FileSystemEventHandler):
                     if now - ts >= self.debounce:
                         ready.append(src)
                         del self._pending[src]
+            identity = None
+            if ready:
+                try:                    # once per batch, so a re-pulled model is noticed
+                    identity = embed.model_identity(refresh=True)
+                except Exception:       # noqa: BLE001 — fall back to the cached value
+                    identity = None
             for src in ready:
                 path = Path(src)
                 if not path.exists():
                     continue
+                # One attempt per settled burst of events. A note that changed
+                # while it was being embedded is reported, not retried here: its
+                # next save emits a new event, so there is no refresh loop.
                 try:
-                    n = index.index_file(db, path, force=False)
-                    if n:
-                        print(f"reindexed {path.name}: {n} chunks")
+                    r = index.index_file_report(db, path, force=False, identity=identity)
+                    if r.status not in (index.UNCHANGED, index.IGNORED):
+                        label = index._label(index.path_id(path))
+                        print(f"{r.status}{label}: {r.chunks} chunks "
+                              f"({r.embedded} embedded, {r.reused} reused)"
+                              + (f" — {r.error}" if r.error else ""))
                 except Exception as e:
-                    print(f"! {path.name}: {e}")
+                    print(f"! watch index error: {index._short_error(e)}")
                     try:  # shared connection may be poisoned — reconnect so the loop self-heals
                         db = store.connect()
                     except Exception:
@@ -124,7 +140,7 @@ def main() -> int:
         try:
             index.build(full=False)
         except Exception as e:
-            print(f"startup reconcile skipped: {e}")
+            print(f"startup reconcile skipped: {index._short_error(e)}")
     threading.Thread(target=_reconcile, daemon=True).start()
     # Serve the local JSON API for the in-Obsidian Cortex plugin (same process).
     try:

@@ -1,0 +1,69 @@
+# Changelog
+
+## 0.2.0 — first release of the RuralNative fork
+
+Forked from Gustav-Proxi/cortex at `6f43e67`. Contracts and acceptance
+criteria are in [docs/SPEC.md](docs/SPEC.md).
+
+### Added
+- `get_note_range` — bounded line/size reads with `version` and
+  `next_start_line`. Lines are never split: a bound smaller than the first line
+  is refused with `bound_too_small` and the required minimum (also
+  `GET /note?start=&end=&max_chars=`).
+- `get_outline` — heading outline with ordinals, duplicate occurrence,
+  unique anchors, line spans and sizes (also `GET /outline`).
+- `search_text` hits now include the enclosing heading breadcrumb, heading
+  line, `in_frontmatter`/`in_code` and the file `version`.
+- `expected_version` on `write_note`, `append_note`, `patch_note`,
+  `set_property`, `POST /write` and `POST /append`: stale writes are refused
+  with a `version_conflict` (HTTP 409) and nothing is written. Every Cortex
+  writer (including move, delete and attachments) is serialised per note and
+  re-checks its path after acquiring the lock.
+- Exact embedding reuse keyed on provider, host, model name and digest,
+  dimension, endpoint, chunker settings and the embedded input. Reuse is
+  disabled when the model digest is unknown. Opt-in batching via
+  `CORTEX_EMBED_BATCH=1`.
+- `index_status` tool / `cortex.index status` / `GET /index_status`, with
+  source and index versions per file.
+- `check_links` tool / `cortex.index links` / `GET /links`: dry-run
+  validation of wikilinks, embeds, markdown links and heading/block anchors,
+  with root-boundary checks on every target (including symlinks) and an honest
+  checked/skipped/complete report.
+- `get_section` / `patch_note` accept `occurrence` and `"A > B"` breadcrumbs.
+- Test suite (`python -m unittest discover -s tests`) and GitHub Actions CI.
+
+### Changed
+- Indexing hashes every file and re-indexes when the bytes or the indexing
+  signature (model identity, chunker, settings) changed, even with an
+  unchanged mtime/size and without `--full`.
+- Indexing prepares all vectors before touching the store and swaps a
+  file's chunks in one explicit `BEGIN IMMEDIATE` transaction that re-checks
+  the source. Failures and interruptions keep the previous snapshot.
+- `build --full` no longer wipes the index first; `--no-reuse` forces fresh
+  embeddings.
+- Headings inside code fences are ignored by `get_section`, `patch_note` and
+  `get_metadata`.
+- Index and watch logs no longer print note names (`CORTEX_LOG_PATHS=1` to
+  opt in) or exception messages (codes only).
+- `reindex` no longer prints to stdout (which broke the stdio MCP stream).
+- Dependency pinned to `mcp>=1.2.0,<2` (mcp 2.x removed `mcp.server.fastmcp`).
+
+- Embedding vectors must be lists of finite numbers (no NaN/Infinity, strings,
+  booleans or nulls); bad vectors fail the file before the store is touched,
+  and non-finite stored vectors are never reused.
+- `THIRD_PARTY_NOTICES.md` and `licenses/`: copyright notices and license
+  texts for every identified component of the vendored web bundles and fonts
+  (which upstream shipped without them), with documented provenance limits.
+
+### Fixed
+- FTS backfill never ran for databases created before keyword search existed,
+  so re-indexing such rows failed with "database disk image is malformed".
+  `connect()` now detects and rebuilds the keyword index.
+
+### Migration
+- The index schema moves to v2 additively on first open: new `files` and
+  `meta` tables, a nullable `chunks.embed_key` column and `files.signature`.
+  Existing vectors are kept and stay searchable as `legacy`, but they are
+  re-embedded once on the next build, because nothing records which bytes or
+  model produced them. Older Cortex can still open the database. See "Store
+  migration and rollback" in the spec.

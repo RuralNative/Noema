@@ -1,3 +1,6 @@
+# Modified 2026 by the RuralNative/cortex contributors (see NOTICE, CHANGELOG.md):
+# added CHUNKER_VERSION / chunker_signature for the embedding cache key.
+# Original: Gustav-Proxi/cortex, Apache License 2.0.
 """Markdown -> chunks, heading-aware.
 
 Strategy: strip YAML frontmatter (kept as metadata), walk the note splitting on
@@ -15,6 +18,16 @@ from . import config
 
 _FRONTMATTER = re.compile(r"^---\n(.*?)\n---\n", re.DOTALL)
 _HEADING = re.compile(r"^(#{1,6})\s+(.*)$", re.MULTILINE)
+
+# Bump when chunking output changes for the same input; it is part of the
+# embedding reuse key, so a bump invalidates every cached vector.
+CHUNKER_VERSION = "1"
+
+
+def chunker_signature(markdown: bool) -> str:
+    kind = "md" if markdown else "text"
+    return (f"{kind}-v{CHUNKER_VERSION}|chars={config.CHUNK_CHARS}"
+            f"|overlap={config.CHUNK_OVERLAP}")
 
 
 @dataclass

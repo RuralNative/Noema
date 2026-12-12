@@ -16,6 +16,14 @@
 
 </div>
 
+> **About this fork.** `RuralNative/cortex` is an independent fork of
+> [Gustav-Proxi/cortex](https://github.com/Gustav-Proxi/cortex), kept under the
+> same Apache-2.0 license (see [NOTICE](NOTICE)). It isn't affiliated with or
+> endorsed by the upstream author. Version 0.2 adds bounded reads, heading
+> outlines, version-checked writes, transaction-safe indexing with exact
+> embedding reuse, freshness reporting and link checking. See
+> [docs/SPEC.md](docs/SPEC.md) and [CHANGELOG.md](CHANGELOG.md).
+
 > **"Obsidian is the IDE; the LLM is the programmer; the wiki is the codebase."**
 > — Andrej Karpathy, [*LLM Wiki*](https://gist.github.com/karpathy/442a6bf555914893e9891c11519de94f) (2026)
 
@@ -123,26 +131,48 @@ CORTEX_VAULT="$HOME/Claude" ./.venv/bin/python -m cortex.index build
 ./.venv/bin/python -m cortex.index stats
 ```
 
-## The MCP tools (33)
+## The MCP tools (37)
 
-**Search & recall** — `semantic_search`, `related_notes`, `search_text` (grep),
+**Search & recall** — `semantic_search`, `related_notes`, `search_text` (grep, with heading context),
 `search_property` (frontmatter `status`/`type`/`domain`), `hybrid_search`
 (keyword ⊕ vector), `search_filtered` (semantic *within* a property), `backlinks`,
 `outgoing_links`
 **Graph intelligence** — `graph_overview`, `graph_path` (shortest [[link]] path),
 `graph_hubs` ("god nodes"), `graph_communities` (topical clusters),
 `graph_bridges` (semantic-but-unlinked pairs), `graph_export` (mermaid/cypher/graphml/json)
-**Read** — `get_note`, `get_section`, `get_metadata`, `list_notes`,
-`list_folders`, `vault_stats`
-**Write & manage** — `write_note`, `append_note`, `patch_note`, `set_property`,
-`delete_note`, `move_note` (rewrites `[[wikilinks]]` vault-wide)
+**Read** — `get_note`, `get_note_range` (bounded lines/chars + version),
+`get_outline` (heading spans and sizes), `get_section`, `get_metadata`,
+`list_notes`, `list_folders`, `vault_stats`
+**Write & manage** — `write_note`, `append_note`, `patch_note`, `set_property`
+(all accept an optional `expected_version`), `delete_note`, `move_note`
+(rewrites `[[wikilinks]]` vault-wide)
 **Templates & daily** — `create_from_template`, `daily_note`
 **Research** — `lookup_paper` (DOI/arXiv → APA + BibTeX), `deadlines` (gates from
 STATE.md), `suggest_links` (unlinked semantic neighbours)
+**Health** — `index_status` (source vs index freshness), `check_links`
+(dry-run link + anchor check)
 **System** — `reindex`, `run_command` (gated; off unless `CORTEX_ALLOW_EXEC=1`)
 
-Anything the write tools touch is re-embedded by the watcher within ~2 s, so
-search stays current. The only things *not* here are live-UI actions (open a
+Anything the write tools touch is re-embedded by the watcher within a few
+seconds; `index_status` shows what is still pending or failed. A note that is
+being edited continuously can lag the index.
+
+### Safe edits by agents
+
+Read with `get_note_range` or `get_outline` and keep the returned `version`.
+Then pass it as `expected_version` to `patch_note`, `append_note`,
+`set_property` or `write_note`. If the note changed in the meantime, the tool
+returns `{"error": "version_conflict", "current_version": …}` and writes
+nothing. Use `expected_version="absent"` to create a note only if it doesn't
+exist. Cortex serialises its own writers. It can't lock other editors, such as
+Obsidian, that write the file directly.
+
+### Health checks from the CLI
+
+```bash
+./.venv/bin/python -m cortex.index status      # freshness report (JSON)
+./.venv/bin/python -m cortex.index links       # dry-run link check; exit 1 on errors
+``` The only things *not* here are live-UI actions (open a
 note in the running app, fire an Obsidian command) — those genuinely need the
 client.
 
@@ -292,6 +322,20 @@ Front it with auth (Cloudflare Tunnel / Fly) and expose only a sanitized subset
 | `CORTEX_HTTP_API_PORT` | `8788` | loopback JSON API for the Obsidian plugin |
 | `CORTEX_ALLOW_EXEC` | unset | `1` enables `run_command` |
 | `CORTEX_EXEC_TIMEOUT` | `60` | seconds, for `run_command` |
+| `CORTEX_LOCK_DIR` | `<index dir>/locks` | per-note write-lock files (outside the vault) |
+| `CORTEX_EMBED_BATCH` / `CORTEX_EMBED_BATCH_SIZE` | unset / `16` | opt-in Ollama `/api/embed` batching; rebuild with `--full` after switching |
+| `CORTEX_LOG_PATHS` | unset | `1` puts note paths in index/watch logs (off: counts only) |
+
+## Development
+
+```bash
+./.venv/bin/pip install -e .
+./.venv/bin/python -m unittest discover -s tests -v
+```
+
+The tests use synthetic notes in temporary directories and a fake Ollama on an
+ephemeral loopback port. They need no Ollama install and never touch your vault
+or `~/.cortex`. See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Troubleshooting
 
@@ -313,4 +357,10 @@ Front it with auth (Cloudflare Tunnel / Fly) and expose only a sanitized subset
 
 ## License
 
-[Apache-2.0](LICENSE) © 2026 Vaishak G Kumar (Gustav-Proxi).
+[Apache-2.0](LICENSE) © 2026 Vaishak G Kumar (Gustav-Proxi). Fork modifications
+by the RuralNative/cortex contributors under the same license; see [NOTICE](NOTICE).
+Third-party components and their licenses are listed in
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md), with full texts in
+[licenses/](licenses/). The desktop app under `desktop/` is inherited upstream
+source; this fork doesn't build or release it, and its updater points at
+upstream's releases.
