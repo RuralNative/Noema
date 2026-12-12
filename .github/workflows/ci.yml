@@ -2,7 +2,6 @@ name: CI
 
 on:
   push:
-    branches: [main]
   pull_request:
 
 permissions:
@@ -28,3 +27,7 @@ jobs:
         run: python -m compileall -q cortex tests
       - name: Tests
         run: python -m unittest discover -s tests -v
+      - name: Bounded synthetic measurements
+        if: matrix.python-version == '3.12'
+        timeout-minutes: 5
+        run: time python tests/measure.py

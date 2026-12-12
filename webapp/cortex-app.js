@@ -1,3 +1,4 @@
+// Modified 2026 by the RuralNative/cortex contributors. See NOTICE and CHANGELOG.md.
 'use strict';
 /* ============================================================================
    CORTEX — app logic, wired to the live Cortex loopback API (cortex/http_api.py).
@@ -570,14 +571,15 @@ function setMode(m) {
   state.mode = m;
   $$('#modes .chip').forEach((c) => c.dataset.on = String(c.dataset.mode === m));
   $('#q').placeholder = m === 'ask' ? 'Ask your notes a question…' : 'Search your mind…';
-  if (state.query.trim()) runSearch();
+  clearTimeout(searchTimer);
+  if (m !== 'ask' && state.query.trim()) runSearch();
 }
 
 /* ===========================================================================
    WIRING / BOOT
    ========================================================================= */
 let searchTimer;
-$('#q').addEventListener('input', (e) => { state.query = e.target.value; clearTimeout(searchTimer); searchTimer = setTimeout(runSearch, state.mode === 'ask' ? 500 : 220); });
+$('#q').addEventListener('input', (e) => { state.query = e.target.value; clearTimeout(searchTimer); if (state.mode !== 'ask') searchTimer = setTimeout(runSearch, 220); });
 $('#q').addEventListener('keydown', (e) => { if (e.key === 'Enter') { clearTimeout(searchTimer); runSearch(); } });
 $$('#modes .chip').forEach((c) => c.onclick = () => setMode(c.dataset.mode));
 $$('#seg .seg-btn').forEach((b) => b.onclick = () => setView(b.dataset.view));
@@ -617,8 +619,6 @@ async function boot() {
     api('/health').then(setStatus).catch(() => {});
     renderDefaultList();
     setView('graph');
-    // semantic edges are slower (first call embeds every note) — load then refresh.
-    api('/semantic_graph?k=5').then((s) => { applySemantic(s.edges); if (graph) refreshGraph(); }).catch(() => {});
   } catch (e) {
     showOffline(e);
   }

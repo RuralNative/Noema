@@ -1,3 +1,4 @@
+// Modified 2026 by the RuralNative/cortex contributors. See NOTICE and CHANGELOG.md.
 'use strict';
 
 /*
@@ -21,7 +22,7 @@
 const { Plugin, ItemView, PluginSettingTab, Setting, Modal, Menu, Notice, setIcon, requestUrl } = require('obsidian');
 
 const VIEW_TYPE_CORTEX = 'cortex-search';
-const DEFAULT_SETTINGS = { serverUrl: 'http://127.0.0.1:8788', k: 8, autoConnections: true };
+const DEFAULT_SETTINGS = { serverUrl: 'http://127.0.0.1:8788', k: 8, autoConnections: false };
 
 const sleep = (ms) => new Promise((r) => window.setTimeout(r, ms));
 
@@ -240,7 +241,7 @@ class CaptureModal extends Modal {
           url: this.plugin.settings.serverUrl.replace(/\/$/, '') + '/write',
           method: 'POST',
           contentType: 'application/json',
-          body: JSON.stringify({ path, content: body.value || '' }),
+          body: JSON.stringify({ path, content: body.value || '', overwrite: false, expected_version: 'absent' }),
         });
         if (r.json && r.json.error) { new Notice('Cortex: ' + r.json.error); return; }
         new Notice('Saved ' + path);

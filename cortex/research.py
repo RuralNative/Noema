@@ -1,3 +1,4 @@
+# Modified 2026 by the RuralNative/cortex contributors. See NOTICE and CHANGELOG.md.
 """Research-workflow helpers: surface upcoming deadlines from STATE.md, and
 suggest [[wikilinks]] for semantically-near but unlinked notes.
 """
@@ -6,7 +7,7 @@ from __future__ import annotations
 import re
 from datetime import date, datetime, timedelta
 
-from . import embed, store, vault
+from . import config, embed, store, vault
 
 _ISO = re.compile(r"\b(\d{4}-\d{2}-\d{2})\b")
 # Month-name dates as STATE.md actually writes them: "May 31", "Jun 7", "Sep 24, 2026".
@@ -66,9 +67,12 @@ def upcoming_deadlines(days_ahead: int = 21, source: str = "STATE.md") -> list[d
 def suggest_links(path: str, k: int = 8) -> list[dict]:
     """Notes semantically near `path` that it does NOT already link to —
     candidates for [[wikilinks]] (supports the 'every note should connect' habit)."""
+    config.require("semantic")
     text = vault.read_note(path)
     linked = set(vault.outgoing_links(path))
-    hits = store.search(store.connect(), embed.embed_query(text[:4000]), k + 12)
+    from contextlib import closing
+    with closing(store.connect()) as db:
+        hits = store.search(db, embed.embed_query(text[:4000]), k + 12)
     out, seen = [], set()
     for h in hits:
         if h.path == path:

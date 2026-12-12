@@ -1,3 +1,4 @@
+// Modified 2026 by the RuralNative/cortex contributors. See NOTICE and CHANGELOG.md.
 // Cortex — native macOS app (SwiftUI + SpriteKit), client of the local engine on
 // :8788. Graphite design system per mac/cortex-mac.css: monochrome chrome, colour
 // only in the constellation + domain dots. Build with build.sh (system swiftc).
@@ -83,6 +84,7 @@ final class AppState: ObservableObject {
     // navigation + selection
     @Published var route: Route = .graph
     @Published var selection: String?
+    private var loadedNote: NoteContent?
     @Published var content = ""
     @Published var loadingNote = false
 
@@ -279,8 +281,6 @@ final class AppState: ObservableObject {
             let g = try await api.graph()
             applyGraph(g)
             engineUp = true; errorMessage = nil
-            if let sem = try? await api.semanticEdges() { semanticEdges = sem }
-            if let ext = try? await api.externalGraph() { externalNodes = ext.nodes; externalEdges = ext.edges }
             if let cm = try? await api.communityMap() { communityOf = cm }
             if let h = try? await api.healthInfo() { chunks = h.chunks; notesIndexed = h.notes }
         } catch {
@@ -324,8 +324,6 @@ final class AppState: ObservableObject {
         engineUp = true
         guard graphSig(g) != lastGraphSig else { return }
         applyGraph(g)
-        if let sem = try? await api.semanticEdges() { semanticEdges = sem }
-        if let ext = try? await api.externalGraph() { externalNodes = ext.nodes; externalEdges = ext.edges }
     }
 
     private var polling = false
@@ -346,21 +344,27 @@ final class AppState: ObservableObject {
     }
 
     func loadSelected() async {
-        editing = false; related = []
+        editing = false; related = []; loadedNote = nil
         guard let path = selection else { content = ""; return }
         loadingNote = true; defer { loadingNote = false }
         do {
-            content = try await api.note(path).content
-            if let r = try? await api.related(path) { related = r }
+            let note = try await api.note(path)
+            guard selection == path else { return }
+            loadedNote = note
+            content = note.content
         } catch { content = ""; errorMessage = (error as? CortexError)?.errorDescription }
     }
 
     func beginEdit() { draft = content; editing = true }
     func cancelEdit() { editing = false }
     func save() async {
-        guard let path = selection else { return }
+        guard let path = selection, let note = loadedNote, note.path == path else { return }
         saving = true; defer { saving = false }
-        do { try await api.write(path: path, content: draft); content = draft; editing = false }
+        do {
+            let saved = draft
+            try await api.write(path: path, content: saved, version: note.version)
+            if selection == path { await loadSelected() }
+        }
         catch { errorMessage = (error as? CortexError)?.errorDescription }
     }
 

@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Added automatic, bounded, source-verified lexical request context for cooperating Python hosts.
+- Added a vault-bound SQLite catalog, source line references and a provider-free indexing mode.
+- Changed defaults to read-only notes and explicit semantic, network, generation and HTTP capabilities. The watcher runs separately and retries settled work.
+- Hardened path checks, backups, attachments, move/delete preconditions and inherited client writes. Disabled automatic bulk link rewriting and implicit semantic graph startup.
+- Aligned Markdown sections, YAML boundaries and anchor checks. Added bounded synthetic measurements and regressions. See the README for upgrade and rollback requirements.
+
 ## 0.2.0 — first release of the RuralNative fork
 
 Forked from Gustav-Proxi/cortex at `6f43e67`. Contracts and acceptance

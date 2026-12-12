@@ -1,3 +1,4 @@
+// Modified 2026 by the RuralNative/cortex contributors. See NOTICE and CHANGELOG.md.
 // Native client for the Cortex engine's loopback JSON API (127.0.0.1:8788).
 // The engine (Python, launchd-managed) owns embeddings, search, and vault CRUD;
 // this app is a pure client — no business logic, just typed calls + models.
@@ -16,7 +17,7 @@ struct NoteRef: Identifiable, Hashable {
     }
 }
 
-struct NoteContent: Decodable { let path: String; let content: String }
+struct NoteContent: Decodable { let path: String; let content: String; let version: String }
 
 struct GraphNode: Decodable, Identifiable, Hashable {
     let id: String
@@ -171,8 +172,8 @@ struct CortexAPI {
     }
 
     @discardableResult
-    func write(path: String, content: String, overwrite: Bool = true) async throws -> Bool {
-        _ = try await post("/write", ["path": path, "content": content, "overwrite": overwrite])
+    func write(path: String, content: String, version: String) async throws -> Bool {
+        _ = try await post("/write", ["path": path, "content": content, "overwrite": true, "expected_version": version])
         return true
     }
 }

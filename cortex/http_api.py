@@ -3,14 +3,11 @@
 # Original: Gustav-Proxi/cortex, Apache License 2.0.
 """Tiny local JSON HTTP API over the Cortex engine.
 
-The stdio MCP server is the door for Claude. This is the *other* door: a plain
-JSON endpoint on loopback so code running INSIDE Obsidian (the Cortex plugin) —
-or any local UI — can reach the same search/index without speaking MCP. It's
-served in a background thread by the watcher, so there's no extra always-on
-process. Loopback only (127.0.0.1).
+Run separately with explicit HTTP access on trusted loopback only. The
+watcher never starts a listener. Reads and writes share the process profile.
 
 Endpoints:
-  GET  /health                  -> {ok, notes, chunks, db}
+  GET  /health                  -> {ok, notes, chunks, version, capabilities, watcher}
   POST /search   {query,k}       -> [{path,heading,text,score}]
   POST /related  {path,k}        -> [{...}]
   GET  /note?path=...            -> {path, content}
@@ -25,6 +22,8 @@ Endpoints:
 """
 from __future__ import annotations
 
+from contextlib import closing
+from dataclasses import asdict
 import json
 import mimetypes
 import threading
@@ -32,49 +31,27 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs
 
-from . import claude, config, embed, graphintel, index, links, store, vault
+from . import __version__, claude, config, embed, graphintel, index, links, store, vault
 
 # The local web UI ("Cortex Desktop", browser-served) lives here and is served
 # same-origin with the API below, so the UI's fetches need no CORS relaxation.
 WEBAPP_DIR = Path(__file__).resolve().parent.parent / "webapp"
 
-# Cache for the (slow) semantic-edge computation — the first call embeds every
-# note (~seconds); cached per process and invalidated when the index changes.
-_SEM = {"key": None, "edges": []}
-
-
 def _semantic_edges(k: int, mn: float) -> list[dict]:
-    key = (store.stats(store.connect())["chunks"], k, mn)
-    if _SEM["key"] == key:
-        return _SEM["edges"]
-    db = store.connect()
-    seen, edges = set(), []
-    for rel in vault.list_notes(None, None):
-        try:
-            text = vault.read_note(rel)
-        except vault.VaultError:
-            continue
-        for h in store.search(db, embed.embed_query(text[:4000]), k + 1):
-            if h.path == rel or h.path.startswith("/"):
-                continue          # skip self + external files
-            if mn and h.score < mn:
-                continue
-            a, b = (rel, h.path) if rel < h.path else (h.path, rel)
-            ek = a + "\x00" + b
-            if ek in seen:
-                continue
-            seen.add(ek)
-            edges.append({"source": rel, "target": h.path, "score": round(h.score, 4)})
-    _SEM["key"] = key
-    _SEM["edges"] = edges
-    return edges
+    config.require("semantic-graph")
+    return [dict(source=a, target=b, score=score)
+            for a, b, score in graphintel._semantic_pairs(k, mn)]
 
 
-def _hits(hits) -> list[dict]:
-    return [
-        {"path": h.path, "heading": h.heading, "text": h.text, "score": round(h.score, 4)}
-        for h in hits
-    ]
+def _hits(hits):
+    return [asdict(hit) for hit in hits]
+
+
+def _search(query, k, *, hybrid=False):
+    config.require("semantic")
+    with closing(store.connect()) as db:
+        vector = embed.embed_query(query)
+        return store.search_hybrid(db, query, vector, k) if hybrid else store.search(db, vector, k)
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -93,22 +70,42 @@ class _Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def _read_json(self) -> dict:
-        n = int(self.headers.get("Content-Length", 0) or 0)
-        if not n:
-            return {}
-        try:
-            return json.loads(self.rfile.read(n).decode("utf-8"))
-        except json.JSONDecodeError:
-            return {}
+    def _body(self):
+        n = int(self.headers.get("Content-Length", "0"))
+        if not 0 < n <= 8 * 1024 * 1024:
+            raise ValueError("invalid content length")
+        raw = self.rfile.read(n)
+        if len(raw) != n:
+            raise ValueError("incomplete body")
+        return raw
+
+    def _read_json(self):
+        if self.headers.get_content_type() != "application/json":
+            raise ValueError("JSON required")
+        obj = json.loads(self._body())
+        if not isinstance(obj, dict):
+            raise ValueError("expected object")
+        return obj
+
+    def _local(self):
+        host = self.headers.get("Host", "").split(":")[0]
+        origin = self.headers.get("Origin")
+        return (host in {"127.0.0.1", "localhost"} and
+                (not origin or origin == "http://" + self.headers["Host"]))
 
     # --- routes --------------------------------------------------------------
     def do_GET(self):
+        if not self._local():
+            return self._send(403, {"error": "local requests only"})
         u = urlparse(self.path)
         q = parse_qs(u.query)
         try:
             if u.path == "/health":
-                self._send(200, {"ok": True, **store.stats(store.connect())})
+                with closing(store.connect()) as db:
+                    stats = store.stats(db)
+                stats.pop("db", None)
+                self._send(200, {"ok": True, **stats, "version": __version__,
+                                 "capabilities": sorted(config.CAPABILITIES), "watcher": "unknown"})
             elif u.path == "/note":
                 path = (q.get("path") or [""])[0]
                 if any(k in q for k in ("start", "end", "max_chars", "version")):
@@ -116,7 +113,7 @@ class _Handler(BaseHTTPRequestHandler):
                         path, int((q.get("start") or ["1"])[0]), int((q.get("end") or ["0"])[0]),
                         int((q.get("max_chars") or ["0"])[0]), (q.get("version") or [""])[0]))
                 else:
-                    self._send(200, {"path": path, "content": vault.read_any(path)})
+                    self._send(200, vault.read_range(path))
             elif u.path == "/outline":
                 self._send(200, vault.outline((q.get("path") or [""])[0],
                                               int((q.get("max_headings") or ["0"])[0]),
@@ -171,15 +168,20 @@ class _Handler(BaseHTTPRequestHandler):
             self._send(400, e.to_dict())
         except vault.VaultError as e:
             self._send(400, {"error": str(e)})
-        except Exception as e:  # noqa: BLE001 — surface any engine error as JSON
-            self._send(500, {"error": str(e)})
+        except PermissionError:
+            self._send(403, {"error": "capability denied"})
+        except (ValueError, TypeError):
+            self._send(400, {"error": "invalid request"})
+        except Exception:
+            self._send(500, {"error": "operation failed"})
 
     def _serve_file(self, full) -> None:
         """Serve a file's raw bytes (images / PDFs) with its mime type. Loopback."""
         data = full.read_bytes()
         ctype = mimetypes.guess_type(str(full))[0] or "application/octet-stream"
         self.send_response(200)
-        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Type", ctype if ctype in {"image/jpeg", "image/png", "image/webp", "image/gif"} else "application/octet-stream")
+        self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
@@ -209,36 +211,46 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _attach(self, u) -> None:
         """Save a pasted/dropped binary (image) into the vault's attachments/."""
-        n = int(self.headers.get("Content-Length", 0) or 0)
-        raw = self.rfile.read(n) if n > 0 else b""
+        if self.headers.get_content_type() not in {"application/octet-stream", "image/png", "image/jpeg", "application/pdf"}:
+            raise ValueError("unsupported attachment")
+        raw = self._body()
         name = (parse_qs(u.query).get("name") or ["paste.png"])[0]
         rel = "attachments/" + (Path(name).name or "paste.png")  # basename only
-        try:
-            self._send(200, vault.write_bytes(rel, raw))
-        except vault.VaultError as e:
-            self._send(400, {"error": str(e)})
+        self._send(200, vault.write_bytes(rel, raw))
 
     def do_POST(self):
+        if not self._local():
+            return self._send(403, {"error": "local requests only"})
         u = urlparse(self.path)
-        if u.path == "/attach":
-            return self._attach(u)
-        data = self._read_json()
         try:
+            if u.path in {"/write", "/append", "/attach"}:
+                config.require("http-write")
+            if u.path == "/attach":
+                return self._attach(u)
+            data = self._read_json()
+            if u.path in {"/write", "/append"}:
+                if not isinstance(data.get("content"), str) or not isinstance(data.get("overwrite", False), bool):
+                    raise ValueError("invalid mutation")
+                if not isinstance(data.get("expected_version", ""), str):
+                    raise ValueError("invalid version")
+                if not data.get("expected_version", "").strip():
+                    data["expected_version"] = vault.ABSENT
             if u.path == "/search":
                 query = (data.get("query") or "").strip()
                 k = int(data.get("k", 8))
                 if not query:
                     return self._send(400, {"error": "query required"})
-                hits = store.search(store.connect(), embed.embed_query(query), k)
+                hits = _search(query, k)
                 self._send(200, _hits(hits))
             elif u.path == "/hybrid":
                 query = (data.get("query") or "").strip()
                 k = int(data.get("k", 8))
                 if not query:
                     return self._send(400, {"error": "query required"})
-                hits = store.search_hybrid(store.connect(), query, embed.embed_query(query), k)
+                hits = _search(query, k, hybrid=True)
                 self._send(200, _hits(hits))
             elif u.path == "/ask":
+                config.require("semantic", "generation", "network")
                 query = (data.get("query") or "").strip()
                 k = int(data.get("k", 6))
                 if not query:
@@ -246,9 +258,8 @@ class _Handler(BaseHTTPRequestHandler):
                 claude_bin = claude.find_claude()
                 if not claude_bin:
                     return self._send(200, {"answer": None, "sources": [],
-                        "error": "Ask is off: the Claude Code CLI wasn't found. Install Claude Code (or set "
-                                 "CORTEX_CLAUDE_BIN). Uses your Claude subscription — no API key."})
-                hits = store.search_hybrid(store.connect(), query, embed.embed_query(query), k)
+                        "error": "Ask is unavailable. Check CORTEX_CLAUDE_BIN and provider costs."})
+                hits = _search(query, k, hybrid=True)
                 ctx = "\n\n".join(
                     f"[{i+1}] {h.path}" + (f" › {h.heading}" if h.heading else "") + f"\n{h.text}"
                     for i, h in enumerate(hits)) or "(no relevant notes found)"
@@ -257,21 +268,22 @@ class _Handler(BaseHTTPRequestHandler):
                 try:
                     ans = claude.answer(query, ctx, system=system, model=config.CLAUDE_MODEL, claude_bin=claude_bin)
                     self._send(200, {"answer": ans, "model": f"claude · {config.CLAUDE_MODEL}", "sources": _hits(hits)})
-                except claude.ClaudeError as e:
-                    self._send(200, {"answer": None, "sources": _hits(hits), "error": str(e)})
+                except claude.ClaudeError:
+                    self._send(200, {"answer": None, "sources": _hits(hits), "error": "generation failed"})
             elif u.path == "/related":
+                config.require("semantic")
                 path = data.get("path") or ""
                 k = int(data.get("k", 8))
                 text = vault.read_any(path)
                 hits = [
-                    h for h in store.search(store.connect(), embed.embed_query(text[:4000]), k + 6)
+                    h for h in _search(text[:4000], k + 6)
                     if h.path != path
                 ]
                 self._send(200, _hits(hits[:k]))
             elif u.path == "/write":
                 path = data.get("path") or ""
                 content = data.get("content", "")
-                overwrite = bool(data.get("overwrite", True))
+                overwrite = data.get("overwrite", data["expected_version"] != vault.ABSENT)
                 self._send(200, vault.write_note(path, content, overwrite,
                                                  data.get("expected_version") or ""))
             elif u.path == "/append":
@@ -285,12 +297,17 @@ class _Handler(BaseHTTPRequestHandler):
             self._send(409, e.to_dict())
         except vault.VaultError as e:
             self._send(400, {"error": str(e)})
-        except Exception as e:  # noqa: BLE001
-            self._send(500, {"error": str(e)})
+        except PermissionError:
+            self._send(403, {"error": "capability denied"})
+        except (ValueError, TypeError):
+            self._send(400, {"error": "invalid request"})
+        except Exception:
+            self._send(500, {"error": "operation failed"})
 
 
 def make_server(port: int | None = None) -> ThreadingHTTPServer:
-    return ThreadingHTTPServer(("127.0.0.1", port or config.HTTP_API_PORT), _Handler)
+    config.require("http")
+    return ThreadingHTTPServer(("127.0.0.1", config.HTTP_API_PORT if port is None else port), _Handler)
 
 
 def serve(port: int | None = None) -> None:

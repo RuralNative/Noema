@@ -1,3 +1,4 @@
+# Modified 2026 by the RuralNative/cortex contributors. See NOTICE and CHANGELOG.md.
 """Graph intelligence over the vault's wiki-link + semantic graph — graphify-style
 analytics, but on *notes* and fused with Cortex's embeddings:
 
@@ -12,7 +13,8 @@ import json
 from collections import defaultdict, deque
 from pathlib import Path
 
-from . import embed, store, vault
+from contextlib import closing
+from . import config, embed, store, vault
 
 
 # --- graph plumbing ----------------------------------------------------------
@@ -38,10 +40,8 @@ def _resolve(name: str, nodes: dict) -> str | None:
     if name in nodes:
         return name
     s = Path(name).stem.lower()
-    for nid in nodes:
-        if Path(nid).stem.lower() == s:
-            return nid
-    return None
+    hits = [nid for nid in nodes if Path(nid).stem.lower() == s]
+    return hits[0] if len(hits) == 1 else None
 
 
 # --- shortest path -----------------------------------------------------------
@@ -161,22 +161,23 @@ def communities() -> dict:
 # --- semantic bridges (Cortex × graphify) -----------------------------------
 
 def _semantic_pairs(per_note: int, min_score: float):
-    db = store.connect()
-    seen, pairs = set(), []
-    for rel in vault.list_notes(None, None):
-        try:
-            text = vault.read_note(rel)
-        except vault.VaultError:
-            continue
-        for h in store.search(db, embed.embed_query(text[:4000]), per_note + 1):
-            if h.path == rel or h.path.startswith("/") or (min_score and h.score < min_score):
+    config.require("semantic-graph")
+    with closing(store.connect()) as db:
+        seen, pairs = set(), []
+        for rel in vault.list_notes(None, None):
+            try:
+                text = vault.read_note(rel)
+            except vault.VaultError:
                 continue
-            a, b = (rel, h.path) if rel < h.path else (h.path, rel)
-            if (a, b) in seen:
-                continue
-            seen.add((a, b))
-            pairs.append((a, b, round(h.score, 4)))
-    return pairs
+            for h in store.search(db, embed.embed_query(text[:4000]), per_note + 1):
+                if h.path == rel or h.path.startswith("/") or (min_score and h.score < min_score):
+                    continue
+                a, b = (rel, h.path) if rel < h.path else (h.path, rel)
+                if (a, b) in seen:
+                    continue
+                seen.add((a, b))
+                pairs.append((a, b, round(h.score, 4)))
+        return pairs
 
 
 def bridges(k: int = 20, min_score: float = 0.0) -> list[dict]:
@@ -230,19 +231,17 @@ def _ext_folder(path: str) -> str:
 def _external_paths() -> list[str]:
     """Distinct absolute paths of indexed external (EXTRA_ROOTS) files — these live
     in the store keyed by absolute path, never as vault-relative notes."""
-    db = store.connect()
-    rows = db.execute("SELECT DISTINCT path FROM chunks WHERE path LIKE '/%'").fetchall()
-    return sorted(r[0] for r in rows)
+    with closing(store.connect()) as db:
+        rows = db.execute("SELECT path,version FROM files WHERE path LIKE '/%' AND signature IS NOT NULL")
+        return sorted(p for p, version in rows if store.current_bytes(p, version) is not None)
 
 
-def _doc_text(path: str) -> str:
-    """Clean, already-extracted text for a path, reassembled from its stored chunks
-    (so PDFs read as their pypdf text, not raw bytes; code reads verbatim)."""
-    db = store.connect()
-    rows = db.execute(
-        "SELECT text FROM chunks WHERE path = ? ORDER BY chunk_index", (path,)
-    ).fetchall()
-    return "\n".join(r[0] for r in rows)
+def _doc_text(db, path):
+    rec = store.file_record(db, path)
+    if not rec or not rec["signature"] or store.current_bytes(path, rec["version"]) is None:
+        return ""
+    return "\n".join(r[0] for r in db.execute(
+        "SELECT text FROM chunks WHERE path=? ORDER BY chunk_index LIMIT 5", (path,)))
 
 
 def external_graph(k: int = 4, min_score: float = 0.0) -> dict:
@@ -251,28 +250,29 @@ def external_graph(k: int = 4, min_score: float = 0.0) -> dict:
     external files). Empty when no external roots are indexed, so the default
     vault-only constellation is unchanged. Edges are inherently semantic — the app
     shows them under LINKS = Semantic/Both."""
+    config.require("semantic-graph")
     paths = _external_paths()
     if not paths:
         return {"nodes": [], "edges": []}
-    db = store.connect()
-    nodes = [{"id": p, "label": Path(p).stem, "folder": _ext_folder(p),
-              "type": _ext_kind(p), "status": None, "domain": None, "external": True}
-             for p in paths]
-    seen: set = set()
-    edges = []
-    for p in paths:
-        text = _doc_text(p)
-        if not text:
-            continue
-        for h in store.search(db, embed.embed_query(text[:4000]), k + 1):
-            if h.path == p or (min_score and h.score < min_score):
+    with closing(store.connect()) as db:
+        nodes = [{"id": p, "label": Path(p).stem, "folder": _ext_folder(p),
+                  "type": _ext_kind(p), "status": None, "domain": None, "external": True}
+                 for p in paths]
+        seen: set = set()
+        edges = []
+        for p in paths:
+            text = _doc_text(db, p)
+            if not text:
                 continue
-            a, b = (p, h.path) if p < h.path else (h.path, p)
-            if (a, b) in seen:
-                continue
-            seen.add((a, b))
-            edges.append({"source": p, "target": h.path, "score": round(h.score, 4)})
-    return {"nodes": nodes, "edges": edges}
+            for h in store.search(db, embed.embed_query(text[:4000]), k + 1):
+                if h.path == p or (min_score and h.score < min_score):
+                    continue
+                a, b = (p, h.path) if p < h.path else (h.path, p)
+                if (a, b) in seen:
+                    continue
+                seen.add((a, b))
+                edges.append({"source": p, "target": h.path, "score": round(h.score, 4)})
+        return {"nodes": nodes, "edges": edges}
 
 
 # --- exports -----------------------------------------------------------------
@@ -341,5 +341,5 @@ def overview() -> dict:
         "top_hubs": hubs(8),
         "largest_communities": [{"hub": _stem(max(c, key=lambda n: len(adj[n]))), "size": len(c)}
                                 for c in clusters[:5]],
-        "surprising_bridges": bridges(6),
+        "surprising_bridges": None,  # explicit graph_bridges only
     }

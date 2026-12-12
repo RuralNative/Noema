@@ -31,3 +31,6 @@ desktop/shot
 
 # retired WebKit shell backup
 *.webkit-legacy
+
+# Local verification artifacts
+.task-results/

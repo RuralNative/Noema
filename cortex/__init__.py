@@ -1,8 +1,4 @@
-"""Cortex — a local semantic layer over an Obsidian vault, exposed via MCP.
+# Modified 2026 by the RuralNative/cortex contributors. See NOTICE and CHANGELOG.md.
+"""Cortex provides source-backed Obsidian memory to cooperating agents."""
 
-Smart Connections lives inside Obsidian. Cortex puts the same embedding-based
-recall behind an MCP server, so every Claude surface (Code, desktop, web) and
-any future agent can query one brain.
-"""
-
-__version__ = "0.1.0"
+__version__ = "0.2.0"
