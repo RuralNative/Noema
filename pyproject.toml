@@ -1,6 +1,8 @@
+# Modified 2026 by the RuralNative/cortex contributors (see NOTICE): version,
+# mcp<2 pin, fork URLs. Original: Gustav-Proxi/cortex, Apache License 2.0.
 [project]
 name = "cortex"
-version = "0.1.0"
+version = "0.2.0"
 description = "Local semantic layer over an Obsidian vault, exposed via MCP."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -8,7 +10,9 @@ license = "Apache-2.0"
 authors = [{ name = "Vaishak G Kumar (Gustav-Proxi)" }]
 dependencies = [
     "sqlite-vec>=0.1.6",
-    "mcp>=1.2.0",
+    # mcp 2.x removed mcp.server.fastmcp (renamed MCPServer); the server is
+    # written against the 1.x FastMCP API.
+    "mcp>=1.2.0,<2",
     "watchdog>=4.0.0",
     "pyyaml>=6.0",
     "ruamel.yaml>=0.18",
@@ -16,8 +20,9 @@ dependencies = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/Gustav-Proxi/cortex"
-Repository = "https://github.com/Gustav-Proxi/cortex"
+Homepage = "https://github.com/RuralNative/cortex"
+Repository = "https://github.com/RuralNative/cortex"
+Upstream = "https://github.com/Gustav-Proxi/cortex"
 
 [project.scripts]
 cortex-index = "cortex.index:main"
@@ -30,3 +35,6 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["cortex"]
+
+# Tests use the standard library only (no extra test dependency):
+#   python -m unittest discover -s tests -v
