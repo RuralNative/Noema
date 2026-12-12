@@ -12,11 +12,8 @@ Re-indexing a note replaces its rows in ONE short transaction (`replace_file`):
 embeddings are prepared first, old rows are deleted and new rows inserted
 together, and any failure rolls back to the last good snapshot.
 
-Schema v2 is purely additive over v1 (the upstream layout): a `files` table
-(per-file snapshot + last-attempt state), a `meta` table, and an `embed_key`
-column on `chunks` for exact embedding reuse. Nothing is dropped or rewritten,
-so a v1 database migrates in place on first `connect()` and older Cortex code
-can still read and write it (it simply ignores the new table/column).
+Schema v2 with a separately versioned source catalog. Older writers are
+unsupported. Use a separate database to change vault, index mode or width.
 """
 from __future__ import annotations
 
@@ -29,7 +26,9 @@ from dataclasses import dataclass
 
 import sqlite_vec
 
-from . import config
+from pathlib import Path
+from . import config, embed, vault
+from .markdown import version_of
 
 SCHEMA_VERSION = 2
 
@@ -40,7 +39,10 @@ class Hit:
     heading: str
     text: str
     score: float  # similarity in (0, 1] via 1/(1+L2); hybrid uses an RRF score
-    mtime: float | None = None  # source mtime the chunk was embedded from
+    mtime: float | None = None
+    version: str | None = None
+    start_line: int | None = None
+    end_line: int | None = None
 
 
 def _serialize(vec) -> bytes:
@@ -49,18 +51,68 @@ def _serialize(vec) -> bytes:
     return struct.pack(f"{len(vec)}f", *vec)
 
 
+CATALOG = "1"
+
+
+def validate(db: sqlite3.Connection, *, lexical=False) -> None:
+    meta = dict(db.execute("SELECT key,value FROM meta"))
+    if meta.get("schema_version") != str(SCHEMA_VERSION) or meta.get("catalog") != CATALOG:
+        raise RuntimeError("unsupported index layout; build a separate database")
+    if meta.get("vault") != str(config.VAULT_PATH):
+        raise RuntimeError("index belongs to a different vault; select another CORTEX_DB")
+    if not lexical and meta.get("mode") != ("semantic" if "semantic" in config.CAPABILITIES else "lexical"):
+        raise RuntimeError("index mode changed; select a separate CORTEX_DB")
+
+
 def connect() -> sqlite3.Connection:
     config.ensure_dirs()
-    # Several processes hit this DB at once (watcher, MCP server, CLI). WAL lets
-    # readers and the one writer coexist, and the busy timeout makes a writer
-    # wait for a lock instead of failing with "database is locked".
-    db = sqlite3.connect(str(config.DB_PATH), timeout=30.0)
-    db.execute("PRAGMA busy_timeout=30000")
-    db.execute("PRAGMA journal_mode=WAL")
-    db.execute("PRAGMA synchronous=NORMAL")  # WAL-safe; fewer fsyncs under concurrent writers
-    db.enable_load_extension(True)
-    sqlite_vec.load(db)
-    db.enable_load_extension(False)
+    db = sqlite3.connect(str(config.DB_PATH), timeout=30)
+    try:
+        db.enable_load_extension(True)
+        sqlite_vec.load(db)
+        db.enable_load_extension(False)
+        # Two first openers may race the initial journal-mode transition.
+        for attempt in range(4):
+            try:
+                db.execute("PRAGMA journal_mode=WAL")
+                break
+            except sqlite3.OperationalError as exc:
+                if attempt == 3 or "locked" not in str(exc):
+                    raise
+                time.sleep(0.02 * (attempt + 1))
+        db.execute("PRAGMA synchronous=NORMAL")
+        if not _ready(db):
+            db.execute("BEGIN IMMEDIATE")
+            if not _ready(db):
+                _initialize(db)
+            db.commit()
+        validate(db)
+        return db
+    except BaseException:
+        db.close()
+        raise
+
+
+def _ready(db):
+    tables = dict(db.execute("SELECT name,sql FROM sqlite_master WHERE name IN ('meta','vec_chunks')"))
+    if "vec_chunks" in tables:
+        width = re.search(r"float\s*\[(\d+)\]", tables["vec_chunks"], re.I)
+        if not width or int(width[1]) != config.EMBED_DIM:
+            raise RuntimeError("incompatible vector width; select a separate CORTEX_DB")
+    if "meta" not in tables:
+        return False
+    meta = dict(db.execute("SELECT key,value FROM meta"))
+    if meta.get("schema_version") not in {"1", "2"}:
+        raise RuntimeError("unsupported schema; use a compatible installation")
+    if "catalog" in meta:
+        validate(db)
+        return True
+    if "vault" in meta and meta["vault"] != str(config.VAULT_PATH):
+        raise RuntimeError("foreign vault")
+    return False
+
+
+def _initialize(db):
     db.execute(
         """
         CREATE TABLE IF NOT EXISTS chunks (
@@ -92,7 +144,6 @@ def connect() -> sqlite3.Connection:
         "CREATE TRIGGER IF NOT EXISTS chunks_ad AFTER DELETE ON chunks BEGIN "
         "INSERT INTO chunks_fts(chunks_fts, rowid, text) VALUES('delete', old.id, old.text); END"
     )
-    db.commit()
     # Backfill FTS for chunks indexed before it existed (no re-embed needed).
     # Count INDEXED rows via the fts5 docsize shadow table: `count(*)` on an
     # external-content fts5 table reads the content table (`chunks`), so the
@@ -101,9 +152,20 @@ def connect() -> sqlite3.Connection:
     if (db.execute("SELECT count(*) FROM chunks_fts_docsize").fetchone()[0]
             != db.execute("SELECT count(*) FROM chunks").fetchone()[0]):
         db.execute("INSERT INTO chunks_fts(chunks_fts) VALUES('rebuild')")
-        db.commit()
     _migrate(db)
-    return db
+    # Legacy rows are retained for recovery only. Never infer ownership or
+    # reuse vectors from records written without the binding.
+    db.execute("UPDATE files SET version=NULL, signature=NULL, model=NULL")
+    db.execute("UPDATE chunks SET embed_key=NULL")
+    db.execute("ALTER TABLE chunks ADD COLUMN start_line INTEGER")
+    db.execute("ALTER TABLE chunks ADD COLUMN end_line INTEGER")
+    db.execute("CREATE VIRTUAL TABLE catalog USING fts5(path UNINDEXED,title,properties,headings,links UNINDEXED)")
+    db.executemany("INSERT OR REPLACE INTO meta VALUES (?,?)", [
+        ("vault", str(config.VAULT_PATH)), ("catalog", CATALOG),
+        ("mode", "semantic" if "semantic" in config.CAPABILITIES else "lexical")])
+    for event, ref in (("INSERT", "new"), ("DELETE", "old"), ("UPDATE", "old")):
+        db.execute(f"CREATE TRIGGER invalidate_{event} AFTER {event} ON chunks BEGIN "
+                   f"UPDATE files SET signature=NULL WHERE path={ref}.path; END")
 
 
 def _migrate(db: sqlite3.Connection) -> None:
@@ -134,7 +196,6 @@ def _migrate(db: sqlite3.Connection) -> None:
     db.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)")
     db.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', ?)",
                (str(SCHEMA_VERSION),))
-    db.commit()
 
 
 def file_mtime(db: sqlite3.Connection, path: str) -> float | None:
@@ -200,7 +261,7 @@ def lookup_embeddings(db: sqlite3.Connection, keys: list[str]) -> dict[str, byte
 def replace_file(db: sqlite3.Connection, path: str, rows: list[tuple], vectors: list,
                  embed_keys: list[str | None], *, version: str, mtime: float, size: int,
                  model: str | None, signature: str, status: str = "indexed",
-                 precommit=None) -> None:
+                 precommit=None, catalog=None) -> None:
     """Swap a file's chunks for a fully-prepared new set in ONE short
     `BEGIN IMMEDIATE` transaction (the write lock is taken up front, so the swap
     can't fail half-way on lock upgrade). Refuses to run inside a caller's open
@@ -211,14 +272,22 @@ def replace_file(db: sqlite3.Connection, path: str, rows: list[tuple], vectors: 
         raise TransactionError("replace_file needs a connection with no open transaction")
     db.execute("BEGIN IMMEDIATE")
     try:
-        delete_path(db, path)
+        old = db.execute("SELECT title,properties,headings,links FROM catalog WHERE rowid="
+                         "(SELECT rowid FROM files WHERE path=?)", (path,)).fetchone()
+        # A body-only edit leaves titles, headings, properties and links intact.
+        same_catalog = old is not None and old == catalog
+        delete_path(db, path, keep_catalog=same_catalog)
         upsert_chunks(db, rows, vectors, embed_keys)
         now = time.time()
         db.execute(
-            "INSERT OR REPLACE INTO files(path, version, mtime, size, chunks, model, signature, "
-            "indexed_at, status, error, attempt_at) VALUES (?,?,?,?,?,?,?,?,?,NULL,?)",
-            (path, version, mtime, size, len(rows), model, signature, now, status, now),
+            "INSERT OR REPLACE INTO files(rowid,path,version,mtime,size,chunks,model,signature,"
+            "indexed_at,status,error,attempt_at) VALUES ((SELECT rowid FROM files WHERE path=?),"
+            "?,?,?,?,?,?,?,?,?,NULL,?)",
+            (path, path, version, mtime, size, len(rows), model, signature, now, status, now),
         )
+        if catalog is not None and not same_catalog:
+            db.execute("INSERT INTO catalog(rowid,path,title,properties,headings,links) "
+                       "SELECT rowid,path,?,?,?,? FROM files WHERE path=?", (*catalog, path))
         if precommit is not None:
             precommit()
         db.commit()
@@ -239,7 +308,9 @@ def forget_file(db: sqlite3.Connection, path: str) -> None:
     db.execute("DELETE FROM files WHERE path = ?", (path,))
 
 
-def delete_path(db: sqlite3.Connection, path: str) -> None:
+def delete_path(db: sqlite3.Connection, path: str, *, keep_catalog=False) -> None:
+    if not keep_catalog:
+        db.execute("DELETE FROM catalog WHERE rowid=(SELECT rowid FROM files WHERE path=?)", (path,))
     ids = [r[0] for r in db.execute("SELECT id FROM chunks WHERE path = ?", (path,))]
     if ids:
         qmarks = ",".join("?" * len(ids))
@@ -254,86 +325,96 @@ def upsert_chunks(db: sqlite3.Connection, rows: list[tuple], vectors: list,
     if len(rows) != len(vectors) or (embed_keys is not None and len(embed_keys) != len(rows)):
         raise ValueError("rows / vectors / embed_keys length mismatch")
     keys = embed_keys if embed_keys is not None else [None] * len(rows)
-    for (path, heading, text, mtime, idx), vec, key in zip(rows, vectors, keys):
+    for row, vec, key in zip(rows, vectors, keys):
+        path, heading, text, mtime, idx = row[:5]
+        first, last = row[5:] or (None, None)
         cur = db.execute(
-            "INSERT INTO chunks (path, heading, text, mtime, chunk_index, embed_key) "
-            "VALUES (?,?,?,?,?,?)",
-            (path, heading, text, mtime, idx, key),
+            "INSERT INTO chunks (path, heading, text, mtime, chunk_index, embed_key, start_line, end_line) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (path, heading, text, mtime, idx, key, first, last),
         )
+        if vec is None:
+            continue
         db.execute(
             "INSERT INTO vec_chunks (rowid, embedding) VALUES (?, ?)",
             (cur.lastrowid, _serialize(vec)),
         )
 
 
-def search(db: sqlite3.Connection, query_vec: list[float], k: int = 8) -> list[Hit]:
-    rows = db.execute(
-        """
-        SELECT c.path, c.heading, c.text, v.distance, c.mtime
-        FROM vec_chunks v
-        JOIN chunks c ON c.id = v.rowid
-        WHERE v.embedding MATCH ? AND k = ?
-        ORDER BY v.distance
-        """,
-        (_serialize(query_vec), k),
-    ).fetchall()
-    # vec0 default distance is L2; convert to a friendly similarity score.
-    hits = []
-    for path, heading, text, dist, mtime in rows:
-        hits.append(Hit(path=path, heading=heading or "", text=text,
-                        score=1.0 / (1.0 + max(0.0, dist)), mtime=mtime))
-    return hits
+def current_bytes(path: str, version: str | None) -> bytes | None:
+    if not version:
+        return None
+    try:
+        data = vault.resolve_readable(path).read_bytes()
+    except (vault.VaultError, OSError, RuntimeError):
+        return None
+    return data if version_of(data) == version else None
 
 
-def _fts_query(text: str) -> str:
-    """Free text -> a safe FTS5 MATCH expression (OR of quoted terms)."""
-    return " OR ".join(f'"{t}"' for t in re.findall(r"\w+", text))
+def search(db, query_vec, k=8, *, allowed=None) -> list[Hit]:
+    return _rank(db, query_vec, k, allowed=allowed)
 
 
-def search_hybrid(db: sqlite3.Connection, query_text: str, query_vec: list[float],
-                  k: int = 8) -> list[Hit]:
-    """Reciprocal-rank fusion of vector (semantic) + FTS5 (keyword) results, so
-    exact terms/names rank alongside meaning. Hit.score is the RRF weight here,
-    not a similarity."""
-    pool = max(k * 4, 20)
-    vrows = db.execute(
-        "SELECT rowid FROM vec_chunks WHERE embedding MATCH ? AND k = ? ORDER BY distance",
-        (_serialize(query_vec), pool),
-    ).fetchall()
-    frows = []
-    fq = _fts_query(query_text)
-    if fq:
-        try:
-            frows = db.execute(
-                "SELECT rowid FROM chunks_fts WHERE chunks_fts MATCH ? ORDER BY rank LIMIT ?",
-                (fq, pool),
-            ).fetchall()
-        except sqlite3.OperationalError:
-            frows = []
-    C = 60.0
-    scores: dict[int, float] = {}
-    for rank, (rid,) in enumerate(vrows):
-        scores[rid] = scores.get(rid, 0.0) + 1.0 / (C + rank)
-    for rank, (rid,) in enumerate(frows):
-        scores[rid] = scores.get(rid, 0.0) + 1.0 / (C + rank)
-    if not scores:
-        return []
-    top = sorted(scores, key=scores.get, reverse=True)[:k]
-    qmarks = ",".join("?" * len(top))
-    byid = {
-        row[0]: row
-        for row in db.execute(
-            f"SELECT id, path, heading, text, mtime FROM chunks WHERE id IN ({qmarks})", top
-        )
-    }
-    out = []
-    for rid in top:
-        row = byid.get(rid)
-        if row:
-            _, path, heading, text, mtime = row
-            out.append(Hit(path=path, heading=heading or "", text=text,
-                           score=round(scores[rid], 4), mtime=mtime))
-    return out
+def search_hybrid(db, query_text, query_vec, k=8) -> list[Hit]:
+    return _rank(db, query_vec, k, terms=re.findall(r"\w+", query_text)[:32])
+
+
+def _rank(db, vector, k, *, allowed=None, terms=None):
+    import json
+    from .index import file_signature
+    config.require("semantic")
+    validate(db)
+    identity = embed.model_identity(refresh=True)
+    if not embed.is_verifiable(identity):
+        raise RuntimeError("cannot verify model identity")
+    k = max(1, min(k, 100))
+    pool = max(20, k*4)
+    checked = {}
+    while True:
+        if allowed is None:
+            vectors = db.execute("SELECT rowid,distance FROM vec_chunks WHERE embedding MATCH ? "
+                                 "AND k=? ORDER BY distance", (_serialize(vector), pool)).fetchall()
+        else:
+            vectors = db.execute(
+                "SELECT c.id,vec_distance_L2(v.embedding,?) AS d FROM chunks c "
+                "JOIN vec_chunks v ON v.rowid=c.id WHERE c.path IN (SELECT value FROM json_each(?)) "
+                "ORDER BY d LIMIT ?", (_serialize(vector), json.dumps(sorted(allowed)), pool)).fetchall()
+        scores = {rid: 1/(1+max(0,d)) for rid,d in vectors}
+        if terms:
+            fq = " OR ".join(f'"{t}"' for t in terms)
+            words = db.execute("SELECT rowid FROM chunks_fts WHERE chunks_fts MATCH ? "
+                               "ORDER BY rank LIMIT ?", (fq, pool)).fetchall()
+            scores = {rid: 1/(61+i) for i,(rid,_) in enumerate(vectors)}
+            for i,(rid,) in enumerate(words):
+                scores[rid] = scores.get(rid, 0) + 1/(61+i)
+        out, seen = [], set()
+        for rid in sorted(scores, key=scores.get, reverse=True):
+            row = db.execute("SELECT c.path,c.heading,c.text,f.mtime,f.version,c.start_line,c.end_line,"
+                             "f.signature FROM chunks c JOIN files f ON f.path=c.path WHERE c.id=?",
+                             (rid,)).fetchone()
+            if not row:
+                continue
+            path, heading, text, mtime, version, first, last, sig = row
+            if sig != file_signature(Path(path), identity):
+                continue
+            key = path, version
+            if key not in checked:
+                data = current_bytes(path, version)
+                checked[key] = (data.decode("utf-8").splitlines(keepends=True)
+                                if data is not None and first else data)
+            if not checked[key]:
+                continue
+            if first:
+                text = "".join(checked[key][first-1:last])
+            if (path, text) in seen:
+                continue
+            seen.add((path, text))
+            out.append(Hit(path, heading or "", text, scores[rid], mtime, version, first, last))
+            if len(out) == k:
+                break
+        if len(out) == k or len(vectors) < pool or pool >= 4096:
+            return out
+        pool = min(pool * 2, 4096)
 
 
 def all_paths(db: sqlite3.Connection) -> set[str]:

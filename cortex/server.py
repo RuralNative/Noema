@@ -7,8 +7,7 @@ One local process that gives any MCP client (Claude Code / desktop) the whole
 vault: semantic + literal search, the wiki-link graph, full file management,
 frontmatter, templates, daily notes, and a gated shell escape hatch. It reads
 and writes the vault's markdown directly — no Obsidian plugin, no REST bridge,
-no bearer token. The file watcher keeps the embedding index fresh, so anything
-these tools write is searchable within a couple of seconds.
+no bearer token. The optional watcher updates the index after saves. Check freshness separately.
 
 Not here (needs the running app): opening a note in the UI, firing Obsidian
 commands, the unsaved editor buffer.
@@ -21,10 +20,8 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import re
 from contextlib import contextmanager
-from pathlib import Path
 
 from mcp.server.fastmcp import FastMCP
 
@@ -35,27 +32,14 @@ mcp = FastMCP("cortex")
 
 # --- formatting helpers ------------------------------------------------------
 
-def _freshness(h) -> str:
-    """Semantic hits come from the indexed snapshot, not the current file. Flag
-    hits whose source changed (or vanished) since it was embedded."""
-    try:
-        full = Path(h.path) if os.path.isabs(h.path) else config.VAULT_PATH / h.path
-        if not full.exists():
-            return "  [indexed snapshot; source missing]"
-        if h.mtime is not None and full.stat().st_mtime != h.mtime:
-            return "  [indexed snapshot; source changed since indexing]"
-    except OSError:
-        return ""
-    return ""
-
-
 def _fmt_hits(hits) -> str:
     if not hits:
         return "No matches in the vault index. Run the reindex tool if it's empty."
     out = []
     for h in hits:
         loc = h.path + (f"  ›  {h.heading}" if h.heading else "")
-        out.append(f"### [{h.score:.3f}] {loc}{_freshness(h)}\n{' '.join(h.text.split())}")
+        span = f" lines {h.start_line}-{h.end_line}" if h.start_line else " extracted text"
+        out.append(f"### [{h.score:.3f}] {loc} {h.version}{span}\n{h.text}")
     return "\n\n".join(out)
 
 
@@ -84,7 +68,7 @@ def _safe(fn, *a, **kw) -> str:
         return _json(fn(*a, **kw))
     except (vault.VersionConflict, vault.BoundTooSmall) as e:
         return _json(e.to_dict())
-    except vault.VaultError as e:
+    except (vault.VaultError, PermissionError) as e:
         return f"Error: {e}"
 
 
@@ -122,7 +106,7 @@ def related_notes(path: str, k: int = 8) -> str:
     """
     try:
         text = vault.read_any(path)
-    except vault.VaultError as e:
+    except (vault.VaultError, PermissionError) as e:
         return f"Error: {e}"
     with _db() as db:
         hits = [h for h in store.search(db, embed.embed_query(text[:4000]), k + 6) if h.path != path]
@@ -180,7 +164,7 @@ def get_note(path: str) -> str:
     external files are read-only."""
     try:
         return vault.read_any(path)
-    except vault.VaultError as e:
+    except (vault.VaultError, PermissionError) as e:
         return f"Error: {e}"
 
 
@@ -214,7 +198,7 @@ def get_section(path: str, heading: str, occurrence: int = 0) -> str:
     Nth duplicate (default the first)."""
     try:
         return vault.get_section(path, heading, occurrence)
-    except vault.VaultError as e:
+    except (vault.VaultError, PermissionError) as e:
         return f"Error: {e}"
 
 
@@ -295,16 +279,15 @@ def set_property(path: str, key: str, value: str, expected_version: str = "") ->
 
 
 @mcp.tool()
-def delete_note(path: str) -> str:
+def delete_note(path: str, expected_version: str = "") -> str:
     """Delete a note from the vault (and the watcher prunes it from the index)."""
-    return _safe(vault.delete_note, path)
+    return _safe(vault.delete_note, path, expected_version)
 
 
 @mcp.tool()
-def move_note(src: str, dst: str, update_links: bool = True) -> str:
-    """Move/rename a note. With update_links, rewrites [[wikilinks]] vault-wide
-    so nothing breaks. Returns how many links were rewired."""
-    return _safe(vault.move_note, src, dst, update_links)
+def move_note(src: str, dst: str, update_links: bool = False, expected_version: str = "") -> str:
+    """Move one note without replacing the destination. Link rewriting is disabled."""
+    return _safe(vault.move_note, src, dst, update_links, expected_version)
 
 
 # ============================================================================
@@ -344,8 +327,7 @@ def search_filtered(query: str, field: str, value: str = "", k: int = 8) -> str:
     if not allowed:
         return f"No notes with {field}={value or '(any)'}."
     with _db() as db:
-        hits = [h for h in store.search(db, embed.embed_query(query), max(k * 6, 30))
-                if h.path in allowed]
+        hits = store.search(db, embed.embed_query(query), k, allowed=allowed)
     return _fmt_hits(hits[:k])
 
 
@@ -385,7 +367,7 @@ def suggest_links(path: str, k: int = 8) -> str:
 @mcp.tool()
 def graph_overview() -> str:
     """A one-shot map of the vault's shape: size, top hubs, communities, orphans,
-    and surprising (semantic-but-unlinked) bridges. Start here to understand structure."""
+    and link counts. Request graph_bridges separately for semantic inference. Start here to understand structure."""
     return _safe(graphintel.overview)
 
 
@@ -475,6 +457,9 @@ def main(argv=None) -> int:
     p.add_argument("--http", action="store_true", help="serve streamable-http instead of stdio")
     args = p.parse_args(argv)
     if args.http:
+        config.require("http")
+        if "write" in config.CAPABILITIES:
+            config.require("http-write")
         mcp.settings.host = "127.0.0.1"
         mcp.settings.port = 8787
         mcp.run(transport="streamable-http")

@@ -24,6 +24,7 @@ breadcrumb path). `anchor` is a GitHub-style slug, made unique with `-1`,
 """
 from __future__ import annotations
 
+from bisect import bisect_right
 import hashlib
 import re
 import unicodedata
@@ -94,13 +95,10 @@ class Structure:
     def heading_at(self, line: int) -> Heading | None:
         """Innermost heading whose section contains `line` (None in the
         preamble or frontmatter)."""
-        best = None
-        for h in self.headings:
-            if h.line > line:
-                break
-            if h.end_line >= line:
-                best = h
-        return best
+        pos = bisect_right(self.headings, line, key=lambda h: h.line)
+        if pos and line <= self.headings[pos-1].end_line:
+            return self.headings[pos-1]
+        return None
 
     def find(self, title: str) -> list[Heading]:
         """Headings whose title equals `title` (case/normalisation-insensitive),
@@ -111,17 +109,29 @@ class Structure:
         return [h for h in self.headings if fold(h.title) == want]
 
 
+def _frontmatter_end(lines: list[str]) -> int:
+    if lines and lines[0].rstrip() == "---":
+        for j in range(1, len(lines)):
+            if lines[j].rstrip() in ("---", "..."):
+                return j + 1
+    return 0
+
+
+def frontmatter_parts(text: str):
+    if not text.startswith("---"):
+        return None
+    lines = text.splitlines(keepends=True)
+    end = _frontmatter_end(lines)
+    if end:
+        return lines[0], "".join(lines[1:end-1]), lines[end-1], "".join(lines[end:])
+    return None
+
+
 def parse(text: str) -> Structure:
     lines = text.splitlines()
     n = len(lines)
-    fm = None
-    i = 0
-    if n and lines[0].rstrip() == "---":
-        for j in range(1, n):
-            if lines[j].rstrip() in ("---", "..."):
-                fm = (1, j + 1)
-                i = j + 1
-                break
+    i = _frontmatter_end(lines)
+    fm = (1, i) if i else None
 
     code: set[int] = set()
     raw: list[tuple[int, int, str]] = []          # (line, level, title)
@@ -150,6 +160,14 @@ def parse(text: str) -> Structure:
     seen_paths: dict[tuple, int] = {}
     used_slugs: set[str] = set()
     slug_counts: dict[str, int] = {}
+    offsets = [0]
+    for line in text.splitlines(keepends=True):
+        offsets.append(offsets[-1] + len(line))
+    ends = {}
+    following = [n + 1] * 7
+    for ln, level, _ in reversed(raw):
+        ends[ln] = min(following[1:level+1]) - 1
+        following[level] = ln
     for k, (ln, level, title) in enumerate(raw):
         while stack and stack[-1][0] >= level:
             stack.pop()
@@ -168,15 +186,11 @@ def parse(text: str) -> Structure:
             slug_counts[base] = suffix
         used_slugs.add(anchor)
         body_end = raw[k + 1][0] - 1 if k + 1 < len(raw) else n
-        end = n
-        for ln2, lvl2, _ in raw[k + 1:]:
-            if lvl2 <= level:
-                end = ln2 - 1
-                break
+        end = ends[ln]
         headings.append(Heading(
             ordinal=k + 1, level=level, title=title, path=path,
             occurrence=seen_paths[key], anchor=anchor,
             line=ln, body_end_line=body_end, end_line=end,
-            chars=sum(len(lines[x]) + 1 for x in range(ln - 1, end)),
+            chars=offsets[end] - offsets[ln-1],
         ))
     return Structure(lines=lines, frontmatter=fm, code_lines=code, headings=headings)

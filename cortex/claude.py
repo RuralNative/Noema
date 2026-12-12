@@ -1,8 +1,5 @@
-"""Generation via the local Claude Code CLI (`claude -p`) — uses the user's
-existing Claude Code subscription auth, NOT an API key. The one egress path,
-used only by the web UI's /ask. Retrieval stays local; the question plus the
-retrieved note snippets are sent to Claude. MCP is disabled (--strict-mcp-config)
-so the answer is a fast, tool-free text completion."""
+# Modified 2026 by the RuralNative/cortex contributors. See NOTICE and CHANGELOG.md.
+"""Explicit HTTP Ask sends questions and retrieved passages to the configured CLI."""
 from __future__ import annotations
 
 import os
@@ -31,6 +28,7 @@ _PATH = ":".join([
 
 def find_claude() -> str | None:
     """Absolute path to the claude binary, or None if not installed."""
+    config.require("generation", "network")
     if config.CLAUDE_BIN:
         return config.CLAUDE_BIN if Path(config.CLAUDE_BIN).exists() else None
     found = shutil.which("claude", path=_PATH)
@@ -41,14 +39,15 @@ def find_claude() -> str | None:
 
 def answer(question: str, context: str, *, system: str, model: str, claude_bin: str,
            timeout: int = 120) -> str:
+    config.require("generation", "network")
     prompt = (f"Question: {question}\n\nNotes from my vault:\n{context}\n\n"
               "Answer the question using only these notes. Cite sources inline as [n]. "
               "If the notes don't contain the answer, say so in one line.")
-    cmd = [claude_bin, "-p", prompt, "--system-prompt", system, "--strict-mcp-config"]
+    cmd = [claude_bin, "-p", "--system-prompt", system, "--strict-mcp-config"]
     if model:
         cmd += ["--model", model]
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
+        proc = subprocess.run(cmd, input=prompt, capture_output=True, text=True, timeout=timeout,
                               env={**os.environ, "PATH": _PATH})
     except subprocess.TimeoutExpired:
         raise ClaudeError(f"claude timed out after {timeout}s")

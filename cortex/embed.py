@@ -48,12 +48,30 @@ class EmbedError(RuntimeError):
         self.code = code
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+# A locally approved embedding endpoint must not silently forward inputs
+# through an environment proxy or redirect them to a different host.
+_local_provider = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+
+
 def _request(path: str, payload: dict | None = None, timeout: float = 120) -> dict:
+    from urllib.parse import urlsplit
+    config.require("semantic")
+    host = urlsplit(config.OLLAMA_HOST)
+    if host.scheme not in {"http", "https"} or host.username is not None or host.query or host.fragment:
+        raise ValueError("invalid provider URL")
+    if host.hostname not in {"127.0.0.1", "localhost", "::1"}:
+        config.require("network")
     url = f"{config.OLLAMA_HOST}{path}"
     data = None if payload is None else json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        send = urllib.request.urlopen if "network" in config.CAPABILITIES else _local_provider.open
+        with send(req, timeout=timeout) as resp:
             return json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as e:
         e.close()
@@ -121,6 +139,7 @@ def embed_documents(texts: Iterable[str]) -> list[list[float]]:
 
 
 def embed_query(text: str) -> list[float]:
+    config.require("semantic")
     return _embed_one(f"{QUERY_PREFIX}{text}")
 
 

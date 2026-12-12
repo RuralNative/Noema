@@ -30,6 +30,7 @@ import threading
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from datetime import date, datetime
+from functools import lru_cache
 from io import StringIO
 from pathlib import Path
 
@@ -37,7 +38,7 @@ import yaml
 from ruamel.yaml import YAML as _RoundTripYAML
 
 from . import config, extract
-from .markdown import parse as parse_structure, version_of
+from .markdown import frontmatter_parts, parse as parse_structure, version_of
 
 try:
     import fcntl
@@ -86,13 +87,13 @@ class VersionConflict(VaultError):
 
 def resolve(rel: str) -> Path:
     """Vault-relative path -> absolute Path, guaranteed inside the vault root."""
-    cleaned = (rel or "").strip().lstrip("/")
-    if not cleaned:
-        raise VaultError("empty path")
-    root = config.VAULT_PATH.resolve()
-    full = (root / cleaned).resolve()
-    if full != root and root not in full.parents:
-        raise VaultError(f"path escapes the vault: {rel!r}")
+    name = Path(rel or "")
+    if not name.parts or name.is_absolute() or ".." in name.parts:
+        raise VaultError("expected a vault-relative path")
+    _ensure_allowed(name.as_posix())
+    full = config.VAULT_PATH / name
+    if full.resolve() != full:
+        raise VaultError("symlinked sources are unsupported")
     return full
 
 
@@ -100,15 +101,22 @@ def rel_of(p: Path) -> str:
     return str(p.resolve().relative_to(config.VAULT_PATH.resolve()))
 
 
+@lru_cache(maxsize=8)
+def _exclusions(patterns: tuple[str, ...]):
+    return re.compile("|".join(fnmatch.translate(os.path.normcase(p)) for p in patterns) or "(?!)")
+
+
 def _ignored(rel: str) -> bool:
-    return any(fnmatch.fnmatch(rel, pat) for pat in config.IGNORE_GLOBS)
+    # Cache the compiled patterns only. Changing the active rules immediately
+    # selects a different matcher, with no path or permission result cached.
+    return bool(_exclusions(tuple(config.IGNORE_GLOBS)).match(os.path.normcase(rel)))
 
 
 def _ensure_allowed(rel: str) -> None:
     """Refuse ops on ignored/protected areas (.obsidian, .trash, .smart-env, …).
     Confines the tools/API to real notes — never config or plugin code, even
     though resolve() would otherwise allow them (they're inside the vault)."""
-    if _ignored((rel or "").strip().lstrip("/")):
+    if _ignored(rel) or _ignored(rel + "/"):
         raise VaultError(f"path is in a protected/ignored area: {rel}")
 
 
@@ -149,14 +157,21 @@ def _write_lock(full: Path):
 
 
 @contextmanager
-def _locked(*rels: str):
+def _locked(*rels: str, attachment=False):
     """Resolve and lock vault paths for writing; yields their resolved Paths.
     Locks are taken in a fixed (sorted) order so multi-path writers (move)
     can't deadlock. After acquiring, every path is resolved AGAIN: if a parent
     was swapped for a symlink (or anything else changed the mapping) while we
-    waited, the write is refused. A swap after this check is still possible;
-    Cortex then writes to the path it validated, never through a new link."""
+    waited, the write is refused. A swap after this check remains possible."""
+    config.require("write")
+    if not config.VAULT_PATH.is_dir():
+        raise VaultError("vault unavailable")
     fulls = [resolve(r) for r in rels]
+    for f in fulls:
+        if not attachment and f.suffix.lower() != ".md":
+            raise VaultError("expected a Markdown note")
+        if f.exists() and not f.is_file():
+            raise VaultError("expected a regular file")
     with ExitStack() as stack:
         for f in sorted(set(fulls), key=str):
             stack.enter_context(_write_lock(f))
@@ -197,10 +212,13 @@ def _precondition(rel: str, full: Path, expected: str):
 
 
 def _decode(data: bytes | None) -> str:
-    return "" if data is None else data.decode("utf-8", errors="replace")
+    try:
+        return "" if data is None else data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise VaultError("cannot edit invalid UTF-8") from exc
 
 
-def _atomic_write(full: Path, content: str, guard=None) -> None:
+def _atomic_write(full: Path, content: str | bytes, guard=None) -> None:
     """Write `content` to `full` atomically and durably: a temp file in the same
     directory, flushed and fsync'd, then `os.replace`d into place (atomic on
     POSIX), then the parent directory fsync'd so the rename survives a crash. A
@@ -213,8 +231,8 @@ def _atomic_write(full: Path, content: str, guard=None) -> None:
     full.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=str(full.parent), prefix=f".{full.name}.", suffix=".tmp")
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(content)
+        with os.fdopen(fd, "wb") as f:
+            f.write(content if isinstance(content, bytes) else content.encode("utf-8"))
             f.flush()
             os.fsync(f.fileno())
         # Preserve the prior file's mode on overwrite — os.replace swaps in a new
@@ -252,15 +270,23 @@ def _to_trash(full: Path, *, move: bool) -> str:
     goes away), `move=False` to leave a backup copy before an overwrite.
     Returns the trash destination's vault-relative path.
     """
-    root = config.VAULT_PATH.resolve()
-    rel = full.resolve().relative_to(root)
-    dest = root / config.TRASH_DIR / rel
+    root = config.VAULT_PATH
+    if full.resolve() != full:
+        raise VaultError("source path changed")
+    rel = full.relative_to(root)
+    trash = Path(config.TRASH_DIR)
+    if (not trash.parts or trash.is_absolute() or ".." in trash.parts
+            or not _ignored((trash / rel).as_posix())):
+        raise VaultError("invalid trash directory")
+    dest = root / trash / rel
+    if dest.resolve() != dest:
+        raise VaultError("unsafe trash destination")
     dest.parent.mkdir(parents=True, exist_ok=True)
     if dest.exists():
         stem, suffix, i = dest.stem, dest.suffix, 1
         while True:
             cand = dest.with_name(f"{stem}.{i}{suffix}")
-            if not cand.exists():
+            if not os.path.lexists(cand):
                 dest = cand
                 break
             i += 1
@@ -271,42 +297,36 @@ def _to_trash(full: Path, *, move: bool) -> str:
     return str(dest.relative_to(root))
 
 
-def iter_notes(folder: str | None = None):
+def iter_notes(folder: str | None = None, *, include_links=False):
     """Yield vault-relative paths of all non-ignored markdown notes."""
     base = resolve(folder) if folder else config.VAULT_PATH
-    if not base.exists():
-        return
-    root = config.VAULT_PATH.resolve()
-    for p in sorted(base.rglob("*.md")):
-        # Lexical (un-resolved) vault-relative path: lets IGNORE_GLOBS skip
-        # .obsidian etc. A symlink whose target escapes the vault (e.g. the
-        # plugin symlink → ~/cortex) would make .resolve() throw, so guard it.
-        try:
-            rel = str(p.relative_to(root))
-        except ValueError:
-            continue
-        if not _ignored(rel):
-            yield rel
+    root = config.VAULT_PATH
+    notes = []
+    for directory, folders, files in os.walk(base):
+        prefix = Path(directory).relative_to(root).as_posix()
+        prefix = "" if prefix == "." else prefix + "/"
+        folders[:] = [name for name in folders if not _ignored(prefix + name + "/")]
+        for name in files:
+            rel = prefix + name
+            if name.lower().endswith(".md") and not _ignored(rel):
+                p = root / rel
+                if include_links or (not p.is_symlink() and p.is_file()):
+                    notes.append(rel)
+    yield from sorted(notes)
 
 
 # --- frontmatter -------------------------------------------------------------
 
-_FM = re.compile(r"^---\n(.*?)\n---\n?", re.DOTALL)
-_WIKILINK = re.compile(r"\[\[([^\]|#]+)(?:[#|][^\]]*)?\]\]")
-
-
 def split_frontmatter(md: str) -> tuple[dict, str]:
-    """Return (frontmatter_dict, body). Empty dict when there's no YAML block."""
-    m = _FM.match(md)
-    if not m:
+    parts = frontmatter_parts(md)
+    if not parts:
         return {}, md
+    _, raw, _, body = parts
     try:
-        data = yaml.safe_load(m.group(1)) or {}
-        if not isinstance(data, dict):
-            data = {}
+        data = yaml.safe_load(raw)
     except yaml.YAMLError:
-        data = {}
-    return data, md[m.end():]
+        data = None
+    return (data if isinstance(data, dict) else {}), body
 
 
 def _join_frontmatter(fm: dict, body: str) -> str:
@@ -321,70 +341,50 @@ def _join_frontmatter(fm: dict, body: str) -> str:
 def read_note(rel: str) -> str:
     _ensure_allowed(rel)
     full = resolve(rel)
-    if not full.exists():
+    if not full.is_file():
         raise VaultError(f"note not found: {rel}")
     return full.read_text(encoding="utf-8", errors="replace")
 
 
-def _under_extra_root(p: Path) -> bool:
-    rp = p.resolve()
-    return any(rp == r or r in rp.parents for r in config.EXTRA_ROOTS)
+def external_allowed(p: Path) -> bool:
+    if (config.VAULT_PATH in p.parents or p.suffix.lower() not in config.INDEX_EXTENSIONS
+            or not extract.is_supported(p)):
+        return False
+    for root in config.EXTRA_ROOTS:
+        if root in p.parents:
+            parts = p.relative_to(root).parts
+            if (not any(x.startswith(".") or x in config.EXTERNAL_IGNORE_DIRS for x in parts)
+                    and p.resolve() == p):
+                return True
+    return False
 
 
 def read_any(path_id: str) -> str:
-    """Read a vault note (vault-relative) OR an indexed external file (an absolute
-    path under a configured EXTRA_ROOT — read-only). Search can return external
-    hits, so the read tools accept their absolute paths; external files are never
-    writable, and only paths actually under a configured root are allowed."""
-    cand = (path_id or "").strip()
-    if os.path.isabs(cand):
-        full = Path(cand).resolve()
-        if not _under_extra_root(full):
-            raise VaultError(f"path is not under an indexed root: {path_id}")
-        if not full.exists():
-            raise VaultError(f"file not found: {path_id}")
-        return full.read_text(encoding="utf-8", errors="replace")
-    return read_note(cand)
+    return resolve_readable(path_id).read_text(encoding="utf-8", errors="replace")
 
 
-def _atomic_write_bytes(full: Path, data: bytes) -> None:
-    full.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=str(full.parent), prefix=f".{full.name}.", suffix=".tmp")
-    try:
-        with os.fdopen(fd, "wb") as f:
-            f.write(data); f.flush(); os.fsync(f.fileno())
-        os.chmod(tmp, 0o644)
-        os.replace(tmp, full)
-    except BaseException:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
-
-
-def write_bytes(rel: str, data: bytes) -> dict:
-    """Write a binary attachment into the vault (path-safe, atomic) — e.g. an
-    image pasted into the editor."""
-    _ensure_allowed(rel)
-    with _locked(rel) as (full,):
-        _atomic_write_bytes(full, data)
-    return {"path": rel, "bytes": len(data)}
+def write_bytes(rel: str, data: bytes, expected_version: str = ABSENT) -> dict:
+    """Create an attachment, or replace an exact version with destructive access."""
+    if Path(rel).suffix.lower() not in {".png", ".jpg", ".jpeg", ".gif", ".webp", ".pdf"}:
+        raise VaultError("unsupported attachment type")
+    expected_version = expected_version.strip() or ABSENT
+    if expected_version != ABSENT:
+        config.require("destructive")
+    with _locked(rel, attachment=True) as (full,):
+        _, guard = _precondition(rel, full, expected_version)
+        _atomic_write(full, data, guard)
+    return {"path": rel, "bytes": len(data), "version": version_of(data)}
 
 
 def resolve_readable(path_id: str) -> Path:
-    """Absolute Path of a readable file — a vault note OR an external-root file —
-    for serving raw bytes (images / PDFs). Path-safe; rejects anything outside."""
-    cand = (path_id or "").strip()
-    if os.path.isabs(cand):
-        full = Path(cand).resolve()
-        if not _under_extra_root(full):
-            raise VaultError(f"path is not under an indexed root: {path_id}")
+    full = Path(path_id)
+    if full.is_absolute():
+        if not external_allowed(full) or full.stat().st_size > config.MAX_INDEX_FILE_BYTES:
+            raise VaultError("external source unavailable")
     else:
-        _ensure_allowed(cand)
-        full = resolve(cand)
+        full = resolve(path_id)
     if not full.is_file():
-        raise VaultError(f"file not found: {path_id}")
+        raise VaultError("file unavailable")
     return full
 
 
@@ -500,7 +500,7 @@ def outline(path_id: str, max_headings: int = 0, max_depth: int = 0) -> dict:
 def metadata(rel: str) -> dict:
     """Frontmatter + structural stats for a note (no body)."""
     full = resolve(rel)
-    if not full.exists():
+    if not full.is_file():
         raise VaultError(f"note not found: {rel}")
     data = full.read_bytes()
     md = data.decode("utf-8", errors="replace")
@@ -511,7 +511,7 @@ def metadata(rel: str) -> dict:
         "version": version_of(data),
         "frontmatter": fm,
         "headings": [h.title for h in parse_structure(md).headings],
-        "outgoing_links": sorted(set(_WIKILINK.findall(body))),
+        "outgoing_links": _wiki_targets(md),
         "words": len(body.split()),
         "bytes": st.st_size,
         "modified": datetime.fromtimestamp(st.st_mtime).isoformat(timespec="seconds"),
@@ -634,70 +634,55 @@ def set_frontmatter(rel: str, key: str, value, expected_version: str = "") -> di
 
 
 def _with_property(md: str, key: str, value) -> str:
-    m = _FM.match(md)
-    if m:
-        y = _RoundTripYAML()
-        y.preserve_quotes = True
-        data = y.load(m.group(1))
-        if data is None:
-            data = {}
-        data[key] = value
-        buf = StringIO()
-        y.dump(data, buf)
-        new_md = f"---\n{buf.getvalue().rstrip(chr(10))}\n---\n{md[m.end():]}"
-    else:
-        new_md = f"---\n{key}: {value}\n---\n{md}"
-    return new_md
+    parts = frontmatter_parts(md)
+    if not parts and md.startswith("---") and md.splitlines()[0].rstrip() == "---":
+        raise VaultError("unterminated frontmatter")
+    nl = "\r\n" if "\r\n" in md else "\n"
+    opening, raw, closing, body = parts or ("---"+nl, "", "---"+nl, md)
+    y = _RoundTripYAML()
+    y.preserve_quotes = True
+    data = y.load(raw)
+    if data is None:
+        data = {}
+    if not isinstance(data, dict):
+        raise VaultError("frontmatter must be a mapping")
+    data[key] = value
+    buf = StringIO()
+    y.dump(data, buf)
+    return opening + buf.getvalue().replace("\n", nl) + closing + body
 
 
-def delete_note(rel: str) -> dict:
-    _ensure_allowed(rel)
+def delete_note(rel: str, expected_version: str = "") -> dict:
+    config.require("destructive")
     with _locked(rel) as (full,):
-        if not full.exists():
-            raise VaultError(f"note not found: {rel}")
-        trashed = _to_trash(full, move=True)  # recoverable: moved to .trash, not unlinked
+        cur, guard = _precondition(rel, full, expected_version)
+        if cur is None:
+            raise VaultError("note not found")
+        if guard:
+            guard()
+        trashed = _to_trash(full, move=True)
     return {"path": rel, "action": "deleted", "trashed": trashed}
 
 
-def move_note(src: str, dst: str, update_links: bool = True) -> dict:
-    """Move/rename a note. When update_links, rewrite [[wikilinks]] vault-wide —
-    both bare `[[Note]]` and path-style `[[folder/Note]]` forms (the trailing
-    lookahead also covers `[[Note|alias]]` and `[[Note#heading]]`)."""
-    _ensure_allowed(src)
-    _ensure_allowed(dst)
-    with _locked(src, dst) as (s, d):        # both ends, in a fixed order
-        if not s.exists():
-            raise VaultError(f"note not found: {src}")
-        if d.exists():
-            raise VaultError(f"destination exists: {dst}")
-        d.parent.mkdir(parents=True, exist_ok=True)
-        s.rename(d)
-    # Link rewiring takes each other note's own lock, after the move's locks
-    # are released (no nested multi-note locking).
-
-    rewired = 0
+def move_note(src: str, dst: str, update_links: bool = False, expected_version: str = "") -> dict:
+    """Single-note move. Refuse bulk rewriting before touching any source."""
+    config.require("destructive")
     if update_links:
-        forms = []  # (compiled pattern, replacement prefix)
-        if Path(src).stem != Path(dst).stem:
-            forms.append((re.compile(r"\[\[" + re.escape(Path(src).stem) + r"(?=[\]|#])"),
-                          f"[[{Path(dst).stem}"))
-        old_path = src[:-3] if src.endswith(".md") else src
-        new_path = dst[:-3] if dst.endswith(".md") else dst
-        if old_path != new_path:
-            forms.append((re.compile(r"\[\[" + re.escape(old_path) + r"(?=[\]|#])"),
-                          f"[[{new_path}"))
-        if forms:
-            for note_rel in iter_notes():
-                with _locked(note_rel) as (p,):
-                    txt = p.read_text(encoding="utf-8", errors="replace")
-                    out, n = txt, 0
-                    for pat, repl in forms:
-                        out, c = pat.subn(repl, out)
-                        n += c
-                    if n:
-                        _atomic_write(p, out)
-                        rewired += n
-    return {"src": src, "dst": dst, "action": "moved", "links_rewired": rewired}
+        raise VaultError("automatic rewrites disabled; review backlinks and check_links")
+    with _locked(src, dst) as (s, d):
+        cur, guard = _precondition(src, s, expected_version)
+        if cur is None:
+            raise VaultError("note not found")
+        d.parent.mkdir(parents=True, exist_ok=True)
+        if guard:
+            guard()
+        try:
+            os.link(s, d)
+        except FileExistsError as exc:
+            raise VaultError("destination exists") from exc
+        s.unlink()
+    return {"src": src, "dst": dst, "action": "moved", "links_rewired": 0,
+            "version": version_of(cur)}
 
 
 # --- listing / structure -----------------------------------------------------
@@ -711,7 +696,7 @@ def list_folders() -> list[str]:
     root = config.VAULT_PATH.resolve()
     out = []
     for p in sorted(root.rglob("*")):
-        if p.is_dir():
+        if not p.is_symlink() and p.is_dir():
             # Lexical relative path so a symlinked dir (e.g. the .obsidian
             # plugin symlink → ~/cortex) is matched by IGNORE_GLOBS and skipped
             # rather than crashing rel_of()'s .resolve().relative_to().
@@ -772,15 +757,17 @@ def search_text(query: str, regex: bool = False, case_sensitive: bool = False,
         except OSError:
             continue
         text = data.decode("utf-8", errors="replace")
+        if not regex and not pat.search(text):
+            continue
         st = None
         for i, line in enumerate(text.splitlines(), 1):
-            if pat.search(line):
+            if match := pat.search(line):
                 if st is None:              # parse once, only for files that hit
                     st = parse_structure(text)
                     v = version_of(data)
                 h = st.heading_at(i)
                 hits.append(TextHit(
-                    path=rel, line=i, text=line.strip()[:200],
+                    path=rel, line=i, text=line[max(0, match.start()-70):max(0, match.start()-70)+200].strip(),
                     heading=h.breadcrumb if h else "", heading_path=h.path if h else [],
                     heading_line=h.line if h else None,
                     heading_ordinal=h.ordinal if h else None,
@@ -813,36 +800,27 @@ def search_frontmatter(field: str, value: str | None = None) -> list[str]:
 
 # --- wiki-link graph ---------------------------------------------------------
 
+def _wiki_targets(md: str) -> list[str]:
+    from .links import _links_in
+    return sorted({target for _, _, kind, _, target, _ in _links_in(parse_structure(md))
+                   if kind in ("wikilink", "embed") and target})
+
+
 def outgoing_links(rel: str) -> list[str]:
-    """[[targets]] this note points to (base names, dedented)."""
-    md = read_note(rel)
-    _, body = split_frontmatter(md)
-    return sorted(set(_WIKILINK.findall(body)))
+    return _wiki_targets(read_note(rel))
 
 
 def backlinks(rel: str) -> list[str]:
-    """Notes that link to this one via [[base-name]]."""
-    base = Path(rel).stem
-    pat = re.compile(r"\[\[" + re.escape(base) + r"(?=[\]|#])")
-    out = []
-    for other in iter_notes():
-        if other == rel:
-            continue
-        if pat.search(resolve(other).read_text(encoding="utf-8", errors="replace")):
-            out.append(other)
-    return out
+    resolve(rel)
+    return [e["source"] for e in link_graph()["edges"] if e["target"] == rel]
 
 
 def link_graph() -> dict:
-    """Whole-vault wiki-link graph for the UI: every note as a node (with its
-    folder + frontmatter type/status/domain/tags for coloring) and one edge per
-    resolved [[wikilink]]. Links are resolved by basename (Obsidian-style), so
-    both `[[Note]]` and `[[folder/Note]]` land on the same target."""
+    from .links import _Index, _resolve_wiki
+    config.require("graph")
+    ix = _Index()
     notes = list(iter_notes())
-    by_stem: dict[str, str] = {}
-    for rel in notes:
-        by_stem.setdefault(Path(rel).stem, rel)
-
+    allowed = set(notes)
     nodes, edges, seen = [], [], set()
     for rel in notes:
         md = resolve(rel).read_text(encoding="utf-8", errors="replace")
@@ -858,8 +836,9 @@ def link_graph() -> dict:
             "domain": fm.get("domain"),
             "tags": tags if isinstance(tags, list) else ([tags] if tags else []),
         })
-        for target in set(_WIKILINK.findall(body)):
-            dst = by_stem.get(Path(target).stem)
+        for target in _wiki_targets(md):
+            matches, _ = _resolve_wiki(ix, rel, target)
+            dst = matches[0] if len(matches) == 1 and matches[0] in allowed else None
             if dst and dst != rel and (rel, dst) not in seen:
                 seen.add((rel, dst))
                 edges.append({"source": rel, "target": dst})
@@ -927,7 +906,7 @@ def run_command(command: str, cwd: str | None = None) -> dict:
     Parity with the plugin's command execution, but opt-in: the gate keeps an
     agent from running arbitrary shell against your machine by default.
     """
-    if not config.ALLOW_EXEC:
+    if not config.ALLOW_EXEC or "write" not in config.CAPABILITIES:
         raise VaultError(
             "command execution is disabled. Set CORTEX_ALLOW_EXEC=1 in the "
             "server env to enable run_command."

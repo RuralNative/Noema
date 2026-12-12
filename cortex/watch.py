@@ -19,7 +19,8 @@ from pathlib import Path
 from watchdog.events import FileSystemEventHandler
 from watchdog.observers import Observer
 
-from . import config, embed, http_api, index, store
+from . import config, index, store
+from contextlib import closing
 
 
 class _Handler(FileSystemEventHandler):
@@ -27,6 +28,8 @@ class _Handler(FileSystemEventHandler):
         self.debounce = debounce
         self._pending: dict[str, float] = {}
         self._lock = threading.Lock()
+        self._attempts = {}
+        self.reconcile = False
 
     def dispatch(self, event):
         # A transient DB error inside a handler must never escape the watchdog
@@ -36,20 +39,22 @@ class _Handler(FileSystemEventHandler):
         try:
             super().dispatch(event)
         except Exception as e:
+            self.reconcile = True
             print(f"! watch error: {type(e).__name__}"
                   + (f" on {getattr(event, 'src_path', '?')}" if config.LOG_PATHS else ""))
 
     def _touch(self, src: str) -> None:
-        if not src.endswith(".md"):
+        if not src.lower().endswith(".md"):
             return
         with self._lock:
-            self._pending[src] = time.time()
+            self._pending[src] = time.monotonic()
+            self._attempts.pop(src, None)
 
     def _prune(self, src_path: str) -> None:
         """Drop a note's chunks from the index (on delete, or the OLD path of a
         move/rename). Opens its own short-lived connection — this runs on the
         watchdog dispatch thread, not the flush loop."""
-        if not src_path.endswith(".md"):
+        if not src_path.lower().endswith(".md"):
             return
         # An os.replace (our atomic write) makes macOS FSEvents emit a spurious
         # deleted(note.md) even though the note is still on disk under a new
@@ -62,13 +67,8 @@ class _Handler(FileSystemEventHandler):
             rel = str(Path(src_path).relative_to(config.VAULT_PATH))
         except ValueError:
             return
-        db = store.connect()
-        try:
-            store.forget_file(db, rel)
-            db.commit()
-            print(f"pruned 1 file{index._label(rel)}")
-        finally:
-            db.close()
+        with closing(store.connect()) as db:
+            index.prune_missing(db, rel)
 
     def on_modified(self, event):
         if not event.is_directory:
@@ -84,81 +84,77 @@ class _Handler(FileSystemEventHandler):
         # An atomic write arrives here too (tmp -> note.md); the tmp src isn't
         # *.md so _prune skips it, and the dest gets re-indexed as normal.
         if event.is_directory:
+            self.reconcile = True
             return
         self._prune(event.src_path)
         self._touch(event.dest_path)
 
     def on_deleted(self, event):
-        if not event.is_directory:
+        if event.is_directory:
+            self.reconcile = True
+        else:
             self._prune(event.src_path)
 
-    def flush_loop(self):
-        db = store.connect()
-        while True:
-            time.sleep(1.0)
-            now = time.time()
-            ready = []
-            with self._lock:
-                for src, ts in list(self._pending.items()):
-                    if now - ts >= self.debounce:
-                        ready.append(src)
-                        del self._pending[src]
-            identity = None
-            if ready:
-                try:                    # once per batch, so a re-pulled model is noticed
-                    identity = embed.model_identity(refresh=True)
-                except Exception:       # noqa: BLE001 — fall back to the cached value
-                    identity = None
+    def flush_once(self):
+        with self._lock:
+            now = time.monotonic()
+            ready = [p for p, ts in self._pending.items() if now-ts >= self.debounce][:64]
+            for p in ready:
+                del self._pending[p]
+        if not ready:
+            return
+        failed = set(ready)
+        try:
+            with closing(store.connect()) as db:
+                identity = index.watcher_identity(db)
+                for src in ready:
+                    result = index.index_file_report(db, Path(src), identity=identity)
+                    if result.status == index.MISSING:
+                        index.prune_missing(db, index.path_id(Path(src)))
+                    if result.status not in (index.FAILED, index.CHANGED):
+                        failed.remove(src)
+        except Exception as exc:
+            print(f"! watcher batch: {index._short_error(exc)}")
+        with self._lock:
             for src in ready:
-                path = Path(src)
-                if not path.exists():
+                if src in self._pending:
                     continue
-                # One attempt per settled burst of events. A note that changed
-                # while it was being embedded is reported, not retried here: its
-                # next save emits a new event, so there is no refresh loop.
-                try:
-                    r = index.index_file_report(db, path, force=False, identity=identity)
-                    if r.status not in (index.UNCHANGED, index.IGNORED):
-                        label = index._label(index.path_id(path))
-                        print(f"{r.status}{label}: {r.chunks} chunks "
-                              f"({r.embedded} embedded, {r.reused} reused)"
-                              + (f" — {r.error}" if r.error else ""))
-                except Exception as e:
-                    print(f"! watch index error: {index._short_error(e)}")
-                    try:  # shared connection may be poisoned — reconnect so the loop self-heals
-                        db = store.connect()
-                    except Exception:
-                        pass
+                n = self._attempts.pop(src, 0)
+                if src in failed:
+                    if n < 2:
+                        self._pending[src] = time.monotonic()
+                        self._attempts[src] = n+1
+                    else:
+                        print("! watcher retries exhausted; run index build")
 
 
 def main() -> int:
+    if "semantic" in config.CAPABILITIES:
+        config.require("semantic-watch")
     handler = _Handler()
-    threading.Thread(target=handler.flush_loop, daemon=True).start()
-    # Catch up on edits/deletions made while the watcher was off (offline drift) —
-    # incremental, in the background so startup isn't blocked.
-    def _reconcile():
-        try:
-            index.build(full=False)
-        except Exception as e:
-            print(f"startup reconcile skipped: {index._short_error(e)}")
-    threading.Thread(target=_reconcile, daemon=True).start()
-    # Serve the local JSON API for the in-Obsidian Cortex plugin (same process).
-    try:
-        http_api.start_in_thread()
-        print(f"cortex http api on http://127.0.0.1:{config.HTTP_API_PORT}")
-    except OSError as e:
-        print(f"http api not started ({e}) — watcher continues without it")
     obs = Observer()
     obs.schedule(handler, str(config.VAULT_PATH), recursive=True)
     obs.start()
-    print(f"watching {config.VAULT_PATH} (Ctrl-C to stop)")
     try:
-        while True:
+        handler.reconcile = True
+        print("watching vault (Ctrl-C to stop)")
+        while obs.is_alive():
+            if handler.reconcile:
+                handler.reconcile = False
+                try:
+                    with closing(store.connect()) as db:
+                        if not index._build(db, False, True, True, background=True)["complete"]:
+                            print("! incomplete reconciliation")
+                except Exception as exc:
+                    print(f"! reconciliation: {index._short_error(exc)}")
+            handler.flush_once()
             time.sleep(1)
+        return 1
     except KeyboardInterrupt:
+        return 0
+    finally:
         obs.stop()
-    obs.join()
-    return 0
+        obs.join()
 
 
 if __name__ == "__main__":

@@ -1,13 +1,79 @@
-# Cortex 0.2 — reliability and structure specification
+# Cortex reliability and request context
 
-Status: implemented in 0.2.0. Scope: the Python engine (`cortex/`), its MCP
-tools and the loopback JSON API. The Obsidian plugin, web UI and macOS app are
-unchanged.
+This source extends the eight 0.2 contracts below. Five principles apply to
+the engine and future changes.
+
+1. Obsidian vaults are the supported foundation. State tested conventions and limits.
+2. Give cooperating AI agents a common interface to memory in saved notes.
+3. Keep useful defaults and explicit optional capabilities. Always enforce access and integrity.
+4. Retrieve relevant evidence automatically before dispatch with zero query-time model calls.
+5. Measure completeness, precision, source accuracy, freshness and latency together, including fast correct writes.
+
+See [setup and capability dependencies](../README.md) and the [verification
+contract](VERIFICATION.md). The Python process operates in one trusted profile
+per vault. The host owns authentication and must keep that configuration
+outside transient chat.
+
+## Automatic request context
+
+A host routes each original request through `cortex.recall.Client.dispatch`.
+The receiver gets the unchanged request and a separate untrusted evidence
+object. Global, client or request opt-out skips retrieval. Failure continues
+without evidence and a status. Exceptions from the receiver propagate and
+never trigger a second dispatch. No query, transcript or answer is persisted.
+Restarting a client with the same trusted setup recovers indexed saved facts.
+A host omitting this boundary or removing context after dispatch can lose
+that benefit. Unsaved facts cannot be reconstructed.
+
+Only read-only SQLite queries and source verification run here. There is no
+provider, readiness probe, semantic graph, generation, query rewriting or
+hidden build. The request path requires a previously built catalog. Manual
+semantic tools are explicit and may contact a provider. They check identity
+and omit incompatible or changed passages. Property-constrained search ranks
+within the matching paths. General manual vector expansion stops at 4,096
+candidates. Manual scores are distances transformed to similarities or
+reciprocal rank scores, never confidence probabilities.
+
+Automatic recall matches up to 24 lexical terms from the first 2,048 request
+characters. It considers up to 64 body and 64 metadata matches and verifies
+up to 64 ranked candidates plus a limited first hop of precomputed wikilinks.
+It prefers more matching terms, exact phrasing and explicit ISO dates on
+ties. Dates are hints. Competing decisions may both matter. Duplicate titles
+can lead to abstention. One source gets a turn before a second window from
+another round. Vocabulary changes without shared terms or aliases, repeated
+headings, short requests and ambiguous names can yield misses or noise.
+Automatic evidence is vault-only. It excludes oversized sources (default
+2 MiB), stale, absent, ignored and unverified records.
+
+The default budget is five complete spans and 1,800 characters of compact
+JSON evidence, with maxima of 20 and 32,000. Control metadata, including a
+single omitted range handle, is separate. Use at least two characters for
+the empty array. The default 250 ms deadline is cooperative, capped at 2 s.
+A blocking filesystem call can outlast it. `coverage` is always bounded.
+Statuses are `matched`, `empty`, `partial`, `disabled`, `denied`, `timeout`
+and `unavailable`. Pool, stale-source and context omissions can mark a result
+partial. Oversized lines are omitted intact. Follow up through `get_note_range`
+with path, start/end line and `expected_version` from the citation or
+continuation. A conflict requires a fresh lookup. A successful response
+cannot prove the absence of other relevant notes or pending edits.
+
+## Obsidian compatibility
+
+These are synthetic on-disk tests. No Obsidian application version or plugin
+matrix is certified.
+
+| Area | Supported scope and limits |
+|---|---|
+| Notes | UTF-8 Markdown, LF/CRLF, no final newline, fenced code, ATX and duplicate headings. Setext, live buffers, Canvas and Bases are outside scope. |
+| Properties | Initial YAML mapping, empty blocks, quoted values, lists and closing `---` or `...`. Round-trip edits may change formatting. Unsupported YAML can fail. |
+| Links | See §8 for wiki links, aliases, Markdown, blocks, assets and slug conventions. Automatic expansion uses simple wiki targets. No broad rewrite or plugin resolver. |
+| Files | Regular files under canonical roots. Symlink aliases are refused. Config, trash and ignored templates are excluded. Use a readable template note outside ignored folders. Single-note moves require hard-link support. |
+| Supplementary sources | Explicit external roots for manual tools. Hidden, excluded, oversized and unsupported files are denied. PDFs require successful text extraction for every page. No OCR. |
 
 ## Goals
 
 Make Cortex safe to use as the shared read/write layer for agents working on a
-markdown vault:
+saved Obsidian vault:
 
 1. Bounded note reads.
 2. Useful bounded heading outlines.
@@ -20,8 +86,7 @@ markdown vault:
 
 ## Non-goals
 
-- No change of embedding provider or model; Ollama + `nomic-embed-text` stay the
-  default. No paid or remote service, no new monitoring framework.
+- Semantic mode uses the existing Ollama provider. Lexical mode is the default.
 - No locking of editors that don't participate (Obsidian, vim, sync clients).
 - No automatic link rewriting, deletion or moving as part of link checks.
 - No wider file access: no new delete/move capabilities, no new roots, no
@@ -53,8 +118,8 @@ markdown vault:
 ## 1. Bounded note reads
 
 `get_note_range(path, start_line=1, end_line=0, max_chars=0, expected_version="")`
-(MCP) and `GET /note?path=&start=&end=&max_chars=&version=` (HTTP; the old
-`/note?path=` response is unchanged when none of those parameters is present).
+(MCP) and `GET /note?path=&start=&end=&max_chars=&version=` (HTTP). The simple
+`/note?path=` response includes version and line metadata.
 
 - Returns whole lines `start_line..end_line` inclusive (`end_line=0`: to end of
   file). With `max_chars>0` it stops **before** the first line that would push the
@@ -116,10 +181,10 @@ Unicode matching, section spans and depth/count bounds.
 `heading` (breadcrumb), `heading_path, heading_line, heading_ordinal,
 in_frontmatter, in_code, version` and `source: "file"`.
 
-Semantic tools (`semantic_search`, `hybrid_search`, …) return indexed
-snapshot text. A hit whose source changed since it was embedded is marked
-`[indexed snapshot; source changed since indexing]`, and a hit whose source is
-gone is marked `[indexed snapshot; source missing]`.
+Semantic tools verify source versions before returning indexed matches.
+They omit changed, deleted, foreign and revoked sources. Markdown results
+include the complete source lines covering the hit. External extracted
+documents may lack line handles.
 
 Acceptance (`SearchTextContextTests`, MCP test): breadcrumb and heading line are
 correct, the version equals the hash of the file bytes, frontmatter and code hits
@@ -127,8 +192,7 @@ are flagged, and `folder`/`k` behave as before.
 
 ## 4. Safe participating writes
 
-`write_note`, `append_note`, `patch_note`, `set_property` (MCP) and
-`POST /write`, `POST /append` (HTTP) take an optional `expected_version`:
+`write_note`, `append_note`, `patch_note`, `set_property` (MCP) take an optional `expected_version`. HTTP write and append default to `absent`. Move and delete also accept a source version.
 
 | value | meaning |
 |---|---|
@@ -144,7 +208,7 @@ Mechanism, per note:
    appear there). **Every** Cortex vault writer takes this lock, participating
    or not: write/append/patch/property, delete, attachments (`write_bytes`),
    `move_note` (source **and** destination, locked in sorted order, so moves
-   can't deadlock) and each note rewired by a move. After the lock is acquired,
+   can't deadlock). After the lock is acquired,
    the path is resolved **again**; if the mapping changed while waiting (e.g. a
    parent folder was swapped for a symlink), the write is refused.
 2. Read the current bytes and compare their version with `expected_version`.
@@ -164,16 +228,18 @@ Limits:
 - The advisory lock binds only Cortex processes. An external editor can still
   write between step 4 and step 5, a window of microseconds. The atomic rename
   alone is not compare-and-swap, and Cortex doesn't claim it is.
-- A parent folder swapped for a symlink *after* the post-lock re-check (step 1)
-  isn't detected. Cortex then writes to the path it validated; it never
-  resolves a link a second time.
+- A parent directory replaced after validation can redirect pathname operations.
+  Use trusted local directories. The locks cannot protect against a hostile filesystem.
 - `flock` is POSIX-only. Where `fcntl` is unavailable (Windows), writers are
   serialised only within one process. `flock` on network filesystems is
   advisory and may not be honoured across hosts.
 
-Unchanged: `resolve()` vault confinement (symlinks resolved, `..`/absolute paths
-refused), protected folders, file-mode preservation, `.trash` backup on
-overwrite, and the existing delete/move semantics (which now also take the lock).
+Resolve rejects absolute vault paths, traversal and symlink aliases.
+Overwrite backups stay inside the configured trash. Attachments are create-only
+unless a destructive caller supplies the current version. The HTTP attachment
+endpoint only creates. Moves fail on a collision. A crash between creating the
+new hard link and unlinking the old path can leave both names. Review
+backlinks before a move and run link checks afterward.
 
 Acceptance (`tests/test_writes.py`): every tool refuses a stale version with the
 bytes unchanged and no backup; matching versions chain correctly; create-only;
@@ -193,8 +259,8 @@ Per file (`index.index_file_report`):
    snapshot has the **same version and the same signature** and the model
    identity is verifiable. mtime/size alone are never trusted. If the bytes are
    identical but the stat differs, only the recorded stat is refreshed.
-2. Chunk, then prepare every vector: reuse exact cached ones (§6) and embed the
-   rest. A failure or interrupt here touches nothing in the store.
+2. Extract from the hashed bytes. Chunk and prepare the lexical catalog. In semantic mode prepare every vector: reuse exact cached ones (§6) and embed the
+   rest. A failure preserves the committed snapshot.
 3. `store.replace_file` refuses to run inside an already-open transaction
    (`TransactionError`): it never commits or absorbs a caller's pending work.
    It then opens one explicit `BEGIN IMMEDIATE` transaction (the write lock is
@@ -207,7 +273,9 @@ Per file (`index.index_file_report`):
 
 `build --full` no longer wipes the index first. It re-checks every file, and each
 old snapshot survives until its replacement commits. Files that vanished from
-disk are pruned, as before, only within the roots this run reconciles.
+disk are pruned only after a completed scan and a fresh absence check.
+Incomplete discovery reports incomplete coverage and skips pruning. A build
+with a failed, changed or missing input exits unsuccessfully.
 
 Outcomes: `indexed, unchanged, empty, failed, changed_during_run, ignored,
 missing`. `build()` returns a counts-only report, and the `reindex` tool includes
@@ -230,7 +298,7 @@ can be replaced.
 
 ## 6. Exact embedding reuse
 
-Each stored chunk carries `embed_key = sha256(json([key version, model identity,
+In semantic mode each verifiable stored chunk carries `embed_key = sha256(json([key version, model identity,
 chunker signature, "search_document: ", exact embedded input]))`, where:
 
 - **model identity** = provider (`ollama`), host (`OLLAMA_HOST`), model name,
@@ -299,7 +367,7 @@ and keeps its snapshot.
 ## 7. Freshness and progress
 
 `index_status(path="", limit=50)` (MCP), `python -m cortex.index status`,
-`GET /index_status`. It **hashes every source file** and compares it with the
+`GET /index_status`. Without a path it hashes each discovered file. A targeted check reads only that path. It computes the source version and compares it with the
 committed `files` records. It returns `as_of, model_identity_verified,
 files_on_disk, chunks_indexed, states, coverage, complete, items` (files needing
 attention, capped by `limit`), `items_total` and `truncated`. Each item carries
@@ -316,7 +384,12 @@ build re-indexes it).
 
 It's a point-in-time comparison and makes no zero-lag promise. Nothing re-embeds
 from a status call. `build()` never retries in a loop, and the watcher indexes
-once per settled burst of filesystem events.
+up to 64 ready paths per batch with two retries per settled burst. Startup
+and directory moves/deletions trigger reconciliation. Semantic watchers
+require explicit `semantic-watch` access and a successful compatible manual
+build. Changed model or chunk settings require another deliberate build. Use an explicit build for
+lost events, unavailable roots or exhausted retries. HTTP health covers API
+access, independent of watcher or provider readiness.
 
 Logs: index and watch logs, and the `files.error` column, carry counts, states
 and content-free error codes only: `EmbedError(code=unreachable|http_<n>|
@@ -368,7 +441,8 @@ links` (exit 1 on errors), `GET /links`. The full resolution rules are in the
   only to the issue list being capped by `limit`.
 - It's a dry run: `files_modified` is always 0 and nothing is rewritten.
 
-The existing `outgoing_links`/`backlinks` behaviour is unchanged.
+Outgoing links and backlinks now ignore fenced and inline code. The link
+graph skips ambiguous targets and backlinks require the graph capability.
 
 Acceptance (`tests/test_links.py`): every issue kind is found with correct line
 numbers, valid links of every form pass, relative links from subfolders
@@ -381,48 +455,41 @@ slug precedence resolves `#x-1` to the second "X".
 
 ## API compatibility
 
-- Every upstream MCP tool keeps its name, required arguments and output shape.
-  New arguments are optional and default to the old behaviour. New fields are
-  additive (`version` on write results and `get_metadata`, context fields on
-  `search_text`).
-- New tools: `get_note_range`, `get_outline`, `index_status`, `check_links`.
-- HTTP: `/note`, `/write` and `/append` are unchanged without the new
-  parameters. New routes: `/outline`, `/index_status`, `/links`. Conflicts return 409.
-- Behaviour changes: fence-aware headings (§2); `build --full` no longer
-  wipes first (§5); every build hashes every file (one read per file, no
-  embedding) instead of trusting mtime; upgrading a v1 index re-embeds once
-  (§migration); logs no longer print note names by default (§7);
-  `get_note_range` rejects `start_line=0`.
-- Dependency: `mcp>=1.2.0,<2`. mcp 2.x removed `mcp.server.fastmcp`, so the
-  unpinned upstream install failed to start.
+All 37 MCP tool names remain. New capabilities gate effects even if a tool
+is advertised. HTTP starts independently, requires JSON for JSON mutations,
+and bounds bodies at 8 MiB. A version conflict returns 409. The HTTP note
+response includes a source version. Inherited clients should migrate to
+create-only capture and versioned edits. Graph overview omits automatic
+semantic computation. See [capabilities](../README.md) for opt-ins.
 
 ## Store migration and rollback
 
-Schema v2 is **additive**. On first `connect()` it adds a nullable
-`chunks.embed_key` column and its index, a `files` table and a `meta` table
-(`schema_version=2`). Nothing is dropped or rewritten, and existing vectors are
-kept. Existing (v1) snapshots are **not** trusted as current, because nothing
-records which bytes or model built them. They stay searchable as `legacy` until
-the next build re-embeds each file, and a file whose re-embedding fails keeps its
-v1 chunks. Upgrading therefore costs one full re-embed of the vault.
+The SQLite schema keeps v2 plus catalog revision 1, with line columns,
+title/property/heading FTS, precomputed links, a canonical vault path and
+index mode. A first writable connection serializes migration and repairs
+pre-FTS count mismatches. It retains legacy chunks and vectors while clearing
+unverified signatures, versions and reuse keys. Legacy text is unavailable
+to retrieval until an explicit build verifies sources. A semantic upgrade
+can involve a full embedding pass. The request adapter never migrates.
 
-`connect()` also repairs an upstream FTS bug. The old backfill check used
-`count(*)` on the external-content FTS5 table, which reads `chunks`, so rows
-indexed before FTS existed were never added to the keyword index, and deleting
-them later failed with "database disk image is malformed". `connect()` now
-compares FTS5's `chunks_fts_docsize` count with `chunks` and runs FTS5
-`'rebuild'` if they differ. Nothing is re-embedded.
+Use a separate new database for upgrades and one per trusted profile. Verify
+the profile, source paths, status and citations. A different canonical vault,
+index mode, unknown schema/catalog or incompatible vector width fails closed
+on normal opens. A lexical reader can consume a semantic catalog for the
+same vault. Path binding assumes trusted local vault directories. Replacing
+the vault at the same path requires a new index. Old writers and sharing
+between unrelated trust boundaries are unsupported. Chunk mutations invalidate
+signatures. Legacy raw rows and revoked sources can remain on disk. To purge,
+build privately into a new location and retire prior copies and backups.
 
-Rollback: older Cortex (schema v1) can open a v2 database unchanged. It ignores
-the new column and tables, and its inserts leave `embed_key` NULL, so those rows
-are never reused. If old code re-indexes a file, the v2 `files` record goes stale
-and the file shows as `dirty` until v2 re-indexes it. To remove v2 entirely, keep
-a copy of the DB before upgrading, or rebuild with the old version. Deleting the
-DB and rebuilding is never required.
+Before migration, stop writers and preserve the complete database with SQLite
+backup or a consistent offline copy including WAL state. Keep the prior
+checkout and settings. Roll back by selecting the matching preserved database,
+never by running an old writer on an upgraded file.
 
 ## Security and privacy
 
-- Path confinement is unchanged: every path goes through `resolve()` /
+- Path confinement applies across operations. every path goes through `resolve()` /
   `resolve_readable()`, and external roots stay read-only. Link checks never read
   outside the vault (`escapes_vault` is reported without opening anything).
 - Lock files live outside the vault, are mode `0600` in a `0700` directory, and

@@ -30,8 +30,12 @@ atexit.register(shutil.rmtree, _BOOT, True)
 os.environ["CORTEX_VAULT"] = str(_BOOT / "vault")
 os.environ["CORTEX_DB"] = str(_BOOT / "db" / "index.db")
 os.environ["CORTEX_EMBED_DIM"] = "16"
+os.environ["CORTEX_CAPABILITIES"] = "write,destructive,semantic,semantic-watch,graph,recall,http,http-write"
+os.environ["CORTEX_HTTP_API_PORT"] = "0"
 os.environ["OLLAMA_HOST"] = "http://127.0.0.1:9"      # replaced per test
-for _k in ("CORTEX_EXTRA_ROOTS", "CORTEX_LOCK_DIR", "CORTEX_EMBED_BATCH",
+for _k in ("CORTEX_TRASH_DIR", "CORTEX_EMBED_MODEL", "CORTEX_CHUNK_CHARS",
+           "CORTEX_CHUNK_OVERLAP", "CORTEX_MAX_INDEX_FILE_BYTES", "CORTEX_INDEX_EXTENSIONS",
+           "CORTEX_EXTRA_ROOTS", "CORTEX_LOCK_DIR", "CORTEX_EMBED_BATCH",
            "CORTEX_LOG_PATHS", "CORTEX_ALLOW_EXEC"):
     os.environ.pop(_k, None)
 

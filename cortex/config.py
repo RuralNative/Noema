@@ -29,6 +29,7 @@ TRASH_DIR = os.environ.get("CORTEX_TRASH_DIR", ".trash")
 # fnmatch '*' spans '/', so 'X/**' excludes everything under X.
 IGNORE_GLOBS = [
     ".obsidian/**",
+    ".trash/**",
     f"{TRASH_DIR}/**",   # derived from TRASH_DIR so trashed notes are ALWAYS ignored
     ".git/**",
     ".smart-env/**",   # Smart Connections' embedding cache — large, not notes
@@ -48,10 +49,8 @@ EMBED_MODEL = os.environ.get("CORTEX_EMBED_MODEL", "nomic-embed-text")
 EMBED_DIM = int(os.environ.get("CORTEX_EMBED_DIM", "768"))
 
 # The web UI's "ask" mode answers with CLAUDE via the local Claude Code CLI
-# (`claude -p`) — your existing Claude Code subscription auth, NO API key, no
-# per-call API billing. On automatically if the claude binary is found (override
-# its path with CORTEX_CLAUDE_BIN). Retrieval stays local; only the answer call
-# (question + retrieved snippets) goes to Claude. This is the one egress path.
+# Requires explicit network and generation capability. The CLI receives the
+# question and excerpts. Provider usage can have additional costs.
 CLAUDE_BIN = os.environ.get("CORTEX_CLAUDE_BIN", "").strip()
 CLAUDE_MODEL = os.environ.get("CORTEX_CLAUDE_MODEL", "sonnet").strip()
 
@@ -100,7 +99,7 @@ def _parse_roots(raw: str) -> list[Path]:
         if not part:
             continue
         p = Path(part).expanduser().resolve()
-        if p.is_dir() and p not in out:
+        if p not in out:
             out.append(p)
     return out
 
@@ -165,4 +164,38 @@ def lock_dir() -> Path:
 
 
 def ensure_dirs() -> None:
-    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    if VAULT_PATH in DB_PATH.resolve().parents:
+        raise ValueError("CORTEX_DB must be outside the vault")
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+
+
+# One profile per trusted process. Reads are local, inference and changes opt in.
+def capabilities(raw: str) -> frozenset[str]:
+    names = frozenset(s.strip() for s in raw.split(",") if s.strip())
+    known = {"write", "destructive", "http", "http-write", "graph", "semantic",
+             "semantic-graph", "semantic-watch", "network", "generation", "recall"}
+    if names - known:
+        raise ValueError("unknown CORTEX_CAPABILITIES entry")
+    for name, needs in {"destructive": {"write"}, "http-write": {"http", "write"},
+                        "semantic-watch": {"semantic"},
+                        "semantic-graph": {"semantic", "graph"},
+                        "generation": {"network"}}.items():
+        if name in names and not needs <= names:
+            raise ValueError(f"{name} requires {sorted(needs)}")
+    return names
+
+
+if (not Path(TRASH_DIR).parts or Path(TRASH_DIR).is_absolute()
+        or ".." in Path(TRASH_DIR).parts or any(x in TRASH_DIR for x in "*?[")):
+    raise ValueError("invalid CORTEX_TRASH_DIR")
+if not 0 <= CHUNK_OVERLAP < CHUNK_CHARS or EMBED_DIM <= 0 or MAX_INDEX_FILE_BYTES <= 0:
+    raise ValueError("invalid chunk, dimension or source size setting")
+
+
+CAPABILITIES = capabilities(os.environ.get("CORTEX_CAPABILITIES", "graph,recall"))
+
+
+def require(*names: str) -> None:
+    for name in names:
+        if name not in CAPABILITIES:
+            raise PermissionError(f"{name} disabled")

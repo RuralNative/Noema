@@ -1,3 +1,4 @@
+# Modified 2026 by the RuralNative/cortex contributors. See NOTICE and CHANGELOG.md.
 """Research-workflow helpers: surface upcoming deadlines from STATE.md, and
 suggest [[wikilinks]] for semantically-near but unlinked notes.
 """
@@ -68,7 +69,9 @@ def suggest_links(path: str, k: int = 8) -> list[dict]:
     candidates for [[wikilinks]] (supports the 'every note should connect' habit)."""
     text = vault.read_note(path)
     linked = set(vault.outgoing_links(path))
-    hits = store.search(store.connect(), embed.embed_query(text[:4000]), k + 12)
+    from contextlib import closing
+    with closing(store.connect()) as db:
+        hits = store.search(db, embed.embed_query(text[:4000]), k + 12)
     out, seen = [], set()
     for h in hits:
         if h.path == path:

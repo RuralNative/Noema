@@ -1,6 +1,6 @@
+# Modified 2026 by the RuralNative/cortex contributors. See NOTICE and CHANGELOG.md.
 """Turn a file into indexable text. Markdown/plain text and source code are read
-verbatim; PDFs go through pypdf. Binary / unsupported types return None and are
-skipped. This is what lets Cortex index a papers folder or a project's codebase
+verbatim; PDFs go through pypdf. Incomplete extraction fails closed. This is what lets Cortex index a papers folder or a project's codebase
 (via CORTEX_EXTRA_ROOTS) alongside the markdown vault, not just `.md`.
 """
 from __future__ import annotations
@@ -32,34 +32,17 @@ def is_supported(path: Path) -> bool:
     return s == ".pdf" or s in TEXT_EXTS
 
 
-def extract_text(path: Path) -> str | None:
-    """Indexable text for a file, or None to skip it."""
-    s = path.suffix.lower()
-    if s == ".pdf":
-        return _pdf_text(path)
-    if s in TEXT_EXTS:
-        try:
-            return path.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            return None
-    return None
-
-
-def _pdf_text(path: Path) -> str | None:
-    try:
-        from pypdf import PdfReader
-    except ImportError:
-        return None                       # pypdf optional — skip PDFs gracefully if absent
-    try:
-        reader = PdfReader(str(path))
-        parts = []
-        for page in reader.pages:
-            try:
-                t = page.extract_text() or ""
-            except Exception:             # noqa: BLE001 — a bad page shouldn't kill the file
-                t = ""
-            if t.strip():
-                parts.append(t)
-        return "\n\n".join(parts) or None
-    except Exception:                     # noqa: BLE001 — encrypted/corrupt PDF → skip
-        return None
+def extract_text(path: Path, data: bytes | None = None) -> str:
+    """A partial PDF or decoding failure must never replace a good snapshot."""
+    if data is None:
+        data = path.read_bytes()
+    if path.suffix.lower() in TEXT_EXTS:
+        return data.decode("utf-8")
+    if path.suffix.lower() != ".pdf":
+        raise ValueError("unsupported extraction")
+    from io import BytesIO
+    from pypdf import PdfReader
+    pages = [page.extract_text() for page in PdfReader(BytesIO(data)).pages]
+    if not pages or any(not page or not page.strip() for page in pages):
+        raise ValueError("incomplete PDF extraction")
+    return "\n\n".join(pages)

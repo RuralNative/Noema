@@ -103,7 +103,7 @@ class _Index:
             real = p.resolve()
         except OSError:
             return False
-        return real == self.root or self.root in real.parents
+        return real == p and self.root in real.parents
 
     def lexical_escape(self, rel: str) -> bool:
         """Is there something at vault-relative `rel` (or `rel`.md) that only
@@ -117,7 +117,7 @@ class _Index:
 
     def exact(self, rel: str) -> list[str]:
         hits = self.by_rel.get(rel.lower(), [])
-        if not hits and not Path(rel).suffix:
+        if not hits and not rel.lower().endswith(".md"):
             hits = self.by_rel.get(rel.lower() + ".md", [])
         return hits
 
@@ -151,7 +151,7 @@ def _resolve_wiki(ix: _Index, src: str, target: str) -> tuple[list[str], str | N
         return hits, None
     suffix = Path(t).suffix.lower()
     if suffix and suffix != ".md":
-        return ix.by_name.get(t.lower(), []), None
+        return ix.by_name.get(t.lower(), []) or ix.by_stem.get(t.lower(), []), None
     stem = t[:-3] if t.lower().endswith(".md") else t
     return ix.by_stem.get(stem.lower(), []), None
 
@@ -190,7 +190,14 @@ def _match_anchor(st: Structure, parts: list[str], md_link: bool) -> tuple[str |
         if len(last) == 1:
             return "malformed_anchor", []
         pat = re.compile(rf"(?:^|\s)\^{re.escape(last[1:])}\s*$")
-        ok = any(pat.search(line) for i, line in enumerate(st.lines, 1) if i not in st.code_lines)
+        first, end = 1, len(st.lines)
+        if len(parts) > 1:
+            issue, headings = _match_anchor(st, parts[:-1], md_link)
+            if issue:
+                return issue, headings
+            first, end = headings[0].line, headings[0].end_line
+        ok = any(pat.search(st.lines[i-1]) for i in range(first, end+1)
+                 if i not in st.code_lines and not st.in_frontmatter(i))
         return (None, []) if ok else ("missing_block", [])
     if md_link and len(stripped) == 1:
         # Explicit GitHub slug first: slugs are unique, so this is exact even
@@ -270,7 +277,7 @@ def check_links(path: str | None = None, folder: str | None = None, limit: int =
             raise vault.VaultError(f"note not found: {path}")
         sources = [path]
     else:
-        sources = list(vault.iter_notes(folder))
+        sources = list(vault.iter_notes(folder, include_links=True))
     issues: list[dict] = []
     skipped: list[dict] = []
     by_kind: dict[str, int] = {}

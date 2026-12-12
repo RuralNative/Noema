@@ -1,8 +1,10 @@
+# Modified 2026 by the RuralNative/cortex contributors. See NOTICE and CHANGELOG.md.
 """Literature helpers — resolve a DOI or arXiv id to paper metadata, and format
 it as APA + BibTeX. Network via stdlib urllib (CrossRef + arXiv public APIs).
 """
 from __future__ import annotations
 
+from . import __version__, config
 import json
 import os
 import re
@@ -16,12 +18,13 @@ _ARXIV = re.compile(r"(\d{4}\.\d{4,5})(?:v\d+)?")
 # data); set CORTEX_CONTACT_EMAIL to use a mailto and get polite-pool treatment.
 _CONTACT = os.environ.get("CORTEX_CONTACT_EMAIL", "")
 _UA = (
-    f"cortex/0.1 (mailto:{_CONTACT})" if _CONTACT
-    else "cortex/0.1 (+https://github.com/Gustav-Proxi/cortex)"
+    f"cortex/{__version__} (mailto:{_CONTACT})" if _CONTACT
+    else f"cortex/{__version__} (+https://github.com/RuralNative/cortex)"
 )
 
 
 def _get(url: str, accept: str = "application/json", timeout: int = 20) -> bytes:
+    config.require("network")
     req = urllib.request.Request(url, headers={"Accept": accept, "User-Agent": _UA})
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return r.read()
@@ -49,7 +52,7 @@ def _from_crossref(doi: str) -> dict:
 
 
 def _from_arxiv(arxiv_id: str) -> dict:
-    raw = _get(f"http://export.arxiv.org/api/query?id_list={arxiv_id}", accept="application/atom+xml")
+    raw = _get(f"https://export.arxiv.org/api/query?id_list={arxiv_id}", accept="application/atom+xml")
     ns = {"a": "http://www.w3.org/2005/Atom"}
     entry = ET.fromstring(raw).find("a:entry", ns)
     if entry is None:

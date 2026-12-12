@@ -11,9 +11,8 @@
   python -m cortex.index status           # source/index freshness report
   python -m cortex.index links            # dry-run link + anchor check
 
-Incremental: a file is re-indexed only if its mtime/size differ from the last
-committed snapshot (or its last attempt failed); files deleted from disk are
-pruned from the store.
+Incremental builds compare source hashes and indexing signatures. Only
+confirmed deletions after successful discovery may prune snapshots.
 
 Per-file safety (docs/SPEC.md §5): the file is read ONCE, chunked, and every
 vector is prepared (reused or embedded) BEFORE the store is touched. The swap
@@ -24,7 +23,6 @@ the previous snapshot exactly as it was, and the attempt is recorded.
 from __future__ import annotations
 
 import argparse
-import fnmatch
 import json
 import os
 import sys
@@ -32,17 +30,13 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import config, embed, extract, store
+from . import config, embed, extract, store, vault
 from .chunk import chunk_markdown, chunk_text, chunker_signature
 from .markdown import version_of
 
 # Per-file outcomes.
 INDEXED, UNCHANGED, EMPTY = "indexed", "unchanged", "empty"
 FAILED, CHANGED, IGNORED, MISSING = "failed", "changed_during_run", "ignored", "missing"
-
-
-def _ignored(rel: str) -> bool:
-    return any(fnmatch.fnmatch(rel, pat) for pat in config.IGNORE_GLOBS)
 
 
 def _log(msg: str, *, err: bool = False) -> None:
@@ -69,56 +63,94 @@ def path_id(p: Path) -> str:
     """Stable index key for a file: vault-relative for vault notes (unchanged,
     backward-compatible), absolute for files under an external root. The leading
     "/" is how the rest of the engine tells an external file from a vault note."""
-    rp = p.resolve()
+    return p.relative_to(config.VAULT_PATH).as_posix() if config.VAULT_PATH in p.parents else str(p)
+
+
+def _belongs_to_reconciled(pid: str) -> bool:
     try:
-        return str(rp.relative_to(config.VAULT_PATH))
-    except ValueError:
-        return str(rp)
+        if Path(pid).is_absolute():
+            return vault.external_allowed(Path(pid))
+        return vault.resolve(pid).suffix.lower() == ".md"
+    except (vault.VaultError, OSError, RuntimeError):
+        return False
 
 
-def iter_notes() -> list[Path]:
+def _scan(root, external):
+    def fail(exc):
+        raise exc
     out = []
-    for p in config.VAULT_PATH.rglob("*.md"):
-        rel = str(p.relative_to(config.VAULT_PATH))
-        if not _ignored(rel):
+    if root.resolve() != root or not root.is_dir():
+        raise OSError("root unavailable")
+    for folder, dirs, names in os.walk(root, onerror=fail):
+        base = Path(folder)
+        if external:
+            dirs[:] = [d for d in dirs if not d.startswith(".") and d not in config.EXTERNAL_IGNORE_DIRS]
+        else:
+            dirs[:] = [d for d in dirs if not vault._ignored(path_id(base/d)+"/")]
+        for name in names:
+            p = base/name
+            if (not external and p.suffix.lower() != ".md") or p.is_symlink():
+                continue
+            if external:
+                if not vault.external_allowed(p) or p.stat().st_size > config.MAX_INDEX_FILE_BYTES:
+                    continue
+            elif vault._ignored(path_id(p)):
+                continue
             out.append(p)
     return out
 
 
-def iter_external() -> list[Path]:
-    """Files to index from CORTEX_EXTRA_ROOTS: only INDEX_EXTENSIONS, never
-    descending into system/dependency/cache dirs or hidden dirs, size-capped."""
-    out: list[Path] = []
-    for root in config.EXTRA_ROOTS:
-        for dirpath, dirnames, filenames in os.walk(root):
-            # Prune ignored + hidden dirs in place so os.walk never descends them.
-            dirnames[:] = [d for d in dirnames
-                           if d not in config.EXTERNAL_IGNORE_DIRS and not d.startswith(".")]
-            for fn in filenames:
-                if fn.startswith("."):
-                    continue
-                if os.path.splitext(fn)[1].lower() not in config.INDEX_EXTENSIONS:
-                    continue
-                p = Path(dirpath) / fn
-                try:
-                    if p.stat().st_size > config.MAX_INDEX_FILE_BYTES:
-                        continue
-                except OSError:
-                    continue
-                out.append(p)
-    return out
+def iter_notes():
+    return _scan(config.VAULT_PATH, False)
 
 
-def _belongs_to_reconciled(path_str: str) -> bool:
-    """Is this stored path within a root THIS run reconciles? Vault-relative
-    paths always are. Absolute (external) paths only if under a configured
-    EXTRA_ROOT — so a watcher running without CORTEX_EXTRA_ROOTS prunes stale
-    vault notes but never wipes an external index built by a CLI run that had
-    the roots set."""
-    if not path_str.startswith("/"):
-        return True
-    p = Path(path_str)
-    return any(p == r or r in p.parents for r in config.EXTRA_ROOTS)
+def iter_external():
+    return [p for root in config.EXTRA_ROOTS for p in _scan(root, True)]
+
+
+def _discover():
+    try:
+        return iter_notes() + iter_external(), True
+    except OSError:
+        return [], False
+
+
+def identity_for_run(refresh=True):
+    return embed.model_identity(refresh=refresh) if "semantic" in config.CAPABILITIES else "lexical"
+
+
+def watcher_identity(db):
+    if "semantic" not in config.CAPABILITIES:
+        return "lexical"
+    config.require("semantic-watch")
+    identity = identity_for_run()
+    expected = db.execute("SELECT value FROM meta WHERE key='watch_signature'").fetchone()
+    if (not embed.is_verifiable(identity) or not expected
+            or expected[0] != file_signature(Path("note.md"), identity)):
+        raise RuntimeError("watcher needs an explicit compatible index build")
+    return identity
+
+
+def prune_missing(db, pid):
+    """Absence must still be observable from an available root under the write lock."""
+    if not _belongs_to_reconciled(pid):
+        return False
+    path = config.VAULT_PATH / pid
+    root = next((r for r in config.EXTRA_ROOTS if r in path.parents), config.VAULT_PATH)
+    if not root.is_dir():
+        return False
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            if root.is_dir():
+                store.forget_file(db, pid)
+                db.commit()
+                return True
+        return False
+    finally:
+        db.rollback()
 
 
 @dataclass
@@ -150,45 +182,51 @@ def index_file_report(db, path: Path, *, force: bool = False, reuse: bool = True
                       identity: str | None = None) -> FileResult:
     """Index one file. `identity` is the embedding identity for this run (the
     build passes one fresh value for all files); defaults to the cached one."""
+    if db.in_transaction:
+        raise store.TransactionError("index_file_report requires its own transaction")
+    store.validate(db)
     pid = path_id(path)
-    # Never embed ignored vault paths (.obsidian, .trash, …). The watcher enqueues
-    # any touched *.md by name, so without this guard a note moved into .trash —
-    # or an edit under .obsidian — would slip into the index and drift from what a
-    # full rebuild (which filters IGNORE_GLOBS) produces. (Vault-relative ids only;
-    # external files are already filtered by iter_external.) Prune any stale entry.
-    if not pid.startswith("/") and _ignored(pid):
-        store.forget_file(db, pid)
-        db.commit()
+    if not path.is_absolute() or not _belongs_to_reconciled(pid):
         return FileResult(IGNORED)
     try:
         st = path.stat()
+        if not path.is_file() or (Path(pid).is_absolute() and st.st_size > config.MAX_INDEX_FILE_BYTES):
+            return FileResult(IGNORED)
     except FileNotFoundError:
         return FileResult(MISSING)
+    except OSError as exc:
+        store.record_attempt(db, pid, FAILED, _short_error(exc))
+        return FileResult(FAILED, error=_short_error(exc))
     rec = store.file_record(db, pid)
     md = extract.is_markdown(path)
     try:
         data = path.read_bytes()
         version = version_of(data)
-        identity = identity or embed.model_identity()
+        identity = identity or identity_for_run(False)
         sig = chunker_signature(md)
         signature = embed.index_signature(identity, sig)
         verifiable = embed.is_verifiable(identity)
         # Snapshots from schema-v1 code have no record: they are kept until a
         # replacement commits, but never trusted as current, so they rebuild.
-        if not force and _snapshot_current(rec, version, signature, identity):
+        if reuse and not force and _snapshot_current(rec, version, signature, identity):
             if rec["mtime"] != st.st_mtime or rec["size"] != st.st_size:
                 store.touch_file(db, pid, st.st_mtime, st.st_size)   # same bytes, new stat
             return FileResult(UNCHANGED, chunks=rec["chunks"])
-        if md:
-            chunks = chunk_markdown(pid, data.decode("utf-8", errors="replace"))
-        else:                               # PDF / source code / plain text from extra roots
-            text = extract.extract_text(path)
-            chunks = chunk_text(pid, text) if text else []
+        text = extract.extract_text(path, data)
+        chunks = chunk_markdown(pid, text) if md else chunk_text(pid, text)
+        catalog = None
+        if md and not Path(pid).is_absolute():
+            props, _ = vault.split_frontmatter(text)
+            props = {str(key): value for key, value in props.items()}
+            catalog = (path.stem, json.dumps(props, default=str, ensure_ascii=False),
+                       json.dumps({c.heading: c.chunk_index for c in reversed(chunks) if c.heading},
+                                  ensure_ascii=False),
+                       json.dumps(vault._wiki_targets(text)))
         inputs = [embed.document_input(c.heading, c.text) for c in chunks]
         # Unknown model digest: no key is stored and nothing is reused, now or later.
-        keys = [embed.document_key(identity, sig, i) if verifiable else None for i in inputs]
+        keys = [embed.document_key(identity, sig, i) if verifiable and identity != "lexical" else None for i in inputs]
         cached = store.lookup_embeddings(db, keys) if (reuse and verifiable and keys) else {}
-        todo = [i for i, k in enumerate(keys) if k is None or k not in cached]
+        todo = [i for i, k in enumerate(keys) if identity != "lexical" and (k is None or k not in cached)]
         fresh = embed.embed_documents([inputs[i] for i in todo]) if todo else []
         if len(fresh) != len(todo):
             raise embed.EmbedError(f"provider returned {len(fresh)} vectors for {len(todo)} chunks",
@@ -205,29 +243,29 @@ def index_file_report(db, path: Path, *, force: bool = False, reuse: bool = True
     def precommit() -> None:
         try:
             st2 = path.stat()
-            same = (st2.st_mtime == st.st_mtime and st2.st_size == st.st_size
+            same = (_belongs_to_reconciled(pid) and st2.st_mtime == st.st_mtime and st2.st_size == st.st_size
                     and version_of(path.read_bytes()) == version)
         except FileNotFoundError:
             same = False
         if not same:
             raise _ChangedDuringRun()
 
-    rows = [(c.path, c.heading, c.text, st.st_mtime, c.chunk_index) for c in chunks]
+    rows = [(c.path, c.heading, c.text, st.st_mtime, c.chunk_index, c.start_line or None, c.end_line or None) for c in chunks]
     try:
         store.replace_file(db, pid, rows, vectors, keys, version=version, mtime=st.st_mtime,
                            size=st.st_size, model=identity, signature=signature,
-                           status=INDEXED if chunks else EMPTY, precommit=precommit)
+                           status=INDEXED if chunks else EMPTY, precommit=precommit, catalog=catalog)
     except _ChangedDuringRun:
         store.record_attempt(db, pid, CHANGED, "source changed while indexing")
         return FileResult(CHANGED, chunks=(rec or {}).get("chunks") or 0,
-                          embedded=len(todo), reused=len(chunks) - len(todo))
+                          embedded=len(todo), reused=len(chunks) - len(todo) if identity != "lexical" else 0)
     except (KeyboardInterrupt, SystemExit):
         raise
     except Exception as e:
         store.record_attempt(db, pid, FAILED, _short_error(e))
         return FileResult(FAILED, chunks=(rec or {}).get("chunks") or 0, error=_short_error(e))
     return FileResult(INDEXED if chunks else EMPTY, chunks=len(chunks),
-                      embedded=len(todo), reused=len(chunks) - len(todo))
+                      embedded=len(todo), reused=len(chunks) - len(todo) if identity != "lexical" else 0)
 
 
 def index_file(db, path: Path, *, force: bool = False) -> int:
@@ -252,22 +290,22 @@ def build(full: bool = False, reuse: bool = True, quiet: bool = False) -> dict:
         db.close()
 
 
-def _build(db, full: bool, reuse: bool, quiet: bool) -> dict:
-    files = iter_notes() + iter_external()      # vault notes + configured external roots
+def _build(db, full: bool, reuse: bool, quiet: bool, *, background=False) -> dict:
+    identity = watcher_identity(db) if background else None
+    files, complete = _discover()
     on_disk = {path_id(p) for p in files}
     known = store.all_paths(db) | set(store.all_file_records(db))
     pruned = 0
     for stale in known - on_disk:               # vanished from disk (reconciled roots only)
-        if _belongs_to_reconciled(stale):
-            store.forget_file(db, stale)
+        if complete and prune_missing(db, stale):
             pruned += 1
     db.commit()
 
     report = {"files_seen": len(files), INDEXED: 0, UNCHANGED: 0, EMPTY: 0, FAILED: 0,
               CHANGED: 0, IGNORED: 0, MISSING: 0, "pruned": pruned,
               "chunks_embedded": 0, "chunks_reused": 0, "started_at": time.time()}
-    identity = embed.model_identity(refresh=True)
-    report["model_identity_verified"] = embed.is_verifiable(identity)
+    identity = identity or (identity_for_run() if complete else "unavailable")
+    report["model_identity_verified"] = complete and embed.is_verifiable(identity)
     for i, path in enumerate(files, 1):
         r = index_file_report(db, path, force=full, reuse=reuse, identity=identity)
         report[r.status] += 1
@@ -280,9 +318,17 @@ def _build(db, full: bool, reuse: bool, quiet: bool) -> dict:
         else:
             _log(f"  [{i}/{len(files)}] {r.status}{_label(path_id(path))}: "
                  f"{r.chunks} chunks ({r.embedded} embedded, {r.reused} reused)")
+    report["complete"] = complete and not (report[FAILED] or report[CHANGED] or report[MISSING])
+    if (not background and report["complete"] and identity != "lexical"
+            and report["model_identity_verified"]):
+        db.execute("INSERT OR REPLACE INTO meta VALUES('watch_signature',?)",
+                   (file_signature(Path("note.md"), identity),))
+        db.commit()
     report["finished_at"] = time.time()
     report["index"] = store.stats(db)
     if not quiet:
+        if not complete:
+            _log("Incomplete source scan. No files pruned.", err=True)
         s = report["index"]
         ext_n = len(config.EXTRA_ROOTS)
         extra = f" ({s.get('external', 0)} external from {ext_n} root(s))" if ext_n else ""
@@ -306,20 +352,41 @@ def index_status(path: str = "", limit: int = 50) -> dict:
     it with the version and indexing signature of its last committed snapshot
     (mtime/size alone are never trusted). Never re-embeds and never loops; a
     note being edited continuously can be dirty again by the time you read it."""
-    files = iter_notes() + iter_external()
-    disk: dict[str, tuple[Path, str | None]] = {}
+    complete = True
+    if path:
+        if not _belongs_to_reconciled(path):
+            return {"as_of": time.time(), "path": path, "state": "unknown", "chunks": 0}
+        p = config.VAULT_PATH / path
+        root = next((r for r in config.EXTRA_ROOTS if r in p.parents), config.VAULT_PATH)
+        if not root.is_dir():
+            return {"as_of": time.time(), "path": path, "state": "unavailable", "complete": False}
+        if Path(path).is_absolute() and p.is_file() and p.stat().st_size > config.MAX_INDEX_FILE_BYTES:
+            return {"as_of": time.time(), "path": path, "state": "unknown", "chunks": 0}
+        files = [p] if p.is_file() else []
+    else:
+        files, complete = _discover()
+        if not complete:
+            return {"as_of": time.time(), "complete": False, "coverage": None, "states": {},
+                    "error": "incomplete_scan"}
+    disk = {}
     for p in files:
         try:
-            disk[path_id(p)] = (p, version_of(p.read_bytes()))
-        except OSError:
+            disk[path_id(p)] = (p, version_of(vault.resolve_readable(path_id(p)).read_bytes()))
+        except (OSError, vault.VaultError):
             disk[path_id(p)] = (p, None)
     db = store.connect()
     try:
-        recs = store.all_file_records(db)
-        counts = store.chunk_counts(db)
+        if path:
+            rec = store.file_record(db, path)
+            recs = {path: rec} if rec else {}
+            n = db.execute("SELECT count(*) FROM chunks WHERE path=?", (path,)).fetchone()[0]
+            counts = {path: n} if n else {}
+        else:
+            recs = store.all_file_records(db)
+            counts = store.chunk_counts(db)
     finally:
         db.close()
-    identity = embed.model_identity(refresh=True)
+    identity = identity_for_run()
     verifiable = embed.is_verifiable(identity)
 
     def state_of(pid: str) -> dict:
@@ -339,9 +406,12 @@ def index_status(path: str = "", limit: int = 50) -> dict:
             item["state"] = "legacy" if pid in counts else NOT_INDEXED
         elif rec["status"] in (FAILED, CHANGED):
             item["state"] = rec["status"]
-            item["has_snapshot"] = rec["version"] is not None
-            item["snapshot_current"] = rec["version"] == src[1]
-        elif rec["version"] != src[1]:
+            item["has_snapshot"] = bool(rec["version"] or item["chunks"])
+            item["snapshot_current"] = bool(rec["version"] and rec["version"] == src[1]
+                                            and item.get("index_signature_current"))
+        elif not rec["version"]:
+            item["state"] = "legacy"
+        elif not src[1] or rec["version"] != src[1] or item["chunks"] != rec["chunks"]:
             item["state"] = DIRTY
         elif not verifiable:
             item["state"] = UNVERIFIED          # model digest unknown right now
@@ -372,7 +442,7 @@ def index_status(path: str = "", limit: int = 50) -> dict:
         "as_of": time.time(),
         "model_identity_verified": verifiable,
         "files_on_disk": on_disk,
-        "chunks_indexed": sum(counts.values()),
+        "chunks_indexed": sum(counts.get(p, 0) for p in universe),
         "states": tally,
         "coverage": round(current / on_disk, 4) if on_disk else 1.0,
         "complete": current == on_disk and not tally.get(ORPHANED),
@@ -385,16 +455,19 @@ def index_status(path: str = "", limit: int = 50) -> dict:
 
 
 def search(query: str, k: int) -> None:
-    db = store.connect()
-    qvec = embed.embed_query(query)
-    for h in store.search(db, qvec, k):
+    from contextlib import closing
+    with closing(store.connect()) as db:
+        hits = store.search(db, embed.embed_query(query), k)
+    for h in hits:
         loc = f"{h.path}" + (f"  ›  {h.heading}" if h.heading else "")
         snippet = " ".join(h.text.split())[:200]
-        print(f"\n[{h.score:.3f}] {loc}\n    {snippet}")
+        print(f"\n[{h.score:.3f}] {loc} {h.version} lines {h.start_line}-{h.end_line}\n    {snippet}")
 
 
 def main(argv=None) -> int:
+    from . import __version__
     p = argparse.ArgumentParser(prog="cortex.index")
+    p.add_argument("--version", action="version", version=f"RuralNative/cortex {__version__}")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     b = sub.add_parser("build", help="index new/changed notes")
@@ -406,6 +479,7 @@ def main(argv=None) -> int:
     s.add_argument("query")
     s.add_argument("-k", type=int, default=8)
 
+    sub.add_parser("profile", help="show capabilities and component identity without opening an index")
     sub.add_parser("stats", help="show index stats")
 
     st = sub.add_parser("status", help="source/index freshness report (JSON)")
@@ -418,13 +492,19 @@ def main(argv=None) -> int:
     lk.add_argument("--limit", type=int, default=200)
 
     args = p.parse_args(argv)
-    if args.cmd == "build":
+    if args.cmd == "profile":
+        print(json.dumps({"project": "RuralNative/cortex", "version": __version__,
+                          "schema": store.SCHEMA_VERSION, "catalog": store.CATALOG,
+                          "capabilities": sorted(config.CAPABILITIES), "exec_flag": config.ALLOW_EXEC}))
+    elif args.cmd == "build":
         r = build(full=args.full, reuse=not args.no_reuse)
-        return 1 if r[FAILED] else 0
+        return 0 if r["complete"] else 1
     elif args.cmd == "search":
         search(args.query, args.k)
     elif args.cmd == "stats":
-        print(store.stats(store.connect()))
+        from contextlib import closing
+        with closing(store.connect()) as db:
+            print(store.stats(db))
     elif args.cmd == "status":
         print(json.dumps(index_status(args.path, args.limit), indent=2, default=str))
     elif args.cmd == "links":
