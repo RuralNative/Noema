@@ -1,3 +1,6 @@
+# Modified 2026 by the RuralNative/cortex contributors (see NOTICE, CHANGELOG.md):
+# added batching, log-privacy and write-lock settings.
+# Original: Gustav-Proxi/cortex, Apache License 2.0.
 """Cortex configuration.
 
 All paths and model choices live here. Override anything via environment
@@ -134,6 +137,31 @@ EXTERNAL_IGNORE_DIRS = {
 # Skip files bigger than this (bytes) inside external roots — a giant log/dump
 # isn't knowledge, and embedding it would bloat the index.
 MAX_INDEX_FILE_BYTES = int(os.environ.get("CORTEX_MAX_INDEX_FILE_BYTES", str(2 * 1024 * 1024)))
+
+
+def _flag(name: str) -> bool:
+    return os.environ.get(name, "").lower() in ("1", "true", "yes", "on")
+
+
+# --- Embedding batching (optional) -------------------------------------------
+# Off by default: one /api/embeddings call per chunk, exactly as before. When on,
+# chunks go to Ollama's /api/embed in bounded batches. That endpoint may return
+# differently-normalised vectors than /api/embeddings, so the endpoint is part of
+# the embedding cache key and switching it requires `index build --full`.
+EMBED_BATCH = _flag("CORTEX_EMBED_BATCH")
+EMBED_BATCH_SIZE = max(1, int(os.environ.get("CORTEX_EMBED_BATCH_SIZE", "16")))
+
+# --- Logging privacy ---------------------------------------------------------
+# Default logs carry counts and states only — no note names, no note text.
+# Opt in to file paths in index/watch logs with CORTEX_LOG_PATHS=1.
+LOG_PATHS = _flag("CORTEX_LOG_PATHS")
+
+
+def lock_dir() -> Path:
+    """Advisory per-note write-lock files. Outside the vault (never indexed or
+    synced with notes); defaults to a sibling of the index DB."""
+    raw = os.environ.get("CORTEX_LOCK_DIR", "").strip()
+    return Path(raw).expanduser() if raw else DB_PATH.parent / "locks"
 
 
 def ensure_dirs() -> None:
