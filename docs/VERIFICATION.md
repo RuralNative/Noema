@@ -1,16 +1,30 @@
-# Local verification
+# Verification
+
+## Push and pull request checks
+
+Every push and pull request runs byte-compilation and full unittest discovery
+on Python 3.10, 3.12 and 3.13, including the request, privacy, integrity and
+zero-model checks. After its tests pass, `test (3.12)` also runs the full
+synthetic benchmark once. Open **Bounded synthetic measurements** in that
+job's log for the JSON report and elapsed time. Use the push run for the
+exact commit and the pull request run for the proposed merge.
+
+Runner errors and a five-minute step timeout fail the job. The timeout
+bounds resource use. Latencies, selection scores and misses are observations.
+A single hosted run cannot establish a speedup or regression. Before release,
+check the candidate commit's log and run the paired comparison below.
+
+## Local checks
 
 From the repository root with the checkout's Python environment active, run
 `sh verify.sh`. This byte-compiles source and tests, runs `python -m unittest
 discover -s tests -v`, then runs `python tests/measure.py`. The last command
-alone prints raw JSON. Keep results private. The full suite needs a non-root
+alone prints raw JSON. Keep local reports out of commits. The full suite needs a non-root
 POSIX environment with local ephemeral sockets, symlinks and child processes.
 All vaults and providers are synthetic. No account, real vault or model is needed.
 
 During development run the affected unittest module first, then discovery.
-Every push and pull request runs compilation and discovery on 3.10, 3.12 and
-3.13 in the existing Actions job, including the request, privacy and integrity
-regressions. Run the bounded comparison locally before committing changes to
+Run the bounded comparison locally before committing changes to
 retrieval, parsing, indexing or storage and before release. Allow two minutes
 for tests and another two for measurement on a development machine. These are
 planning budgets. Record an overrun and investigate instead of silently
