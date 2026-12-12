@@ -1,3 +1,7 @@
+# Modified 2026 by the RuralNative/cortex contributors (see NOTICE, CHANGELOG.md):
+# bounded reads, outlines, fence-aware sections, search context, locked and
+# version-checked writes.
+# Original: Gustav-Proxi/cortex, Apache License 2.0.
 """In-house vault operations — the headless half of the "one brain".
 
 Everything the old Obsidian plugins did over their REST API, done by reading and
@@ -15,13 +19,16 @@ Path safety: every path crossing the API is vault-relative and runs through
 from __future__ import annotations
 
 import fnmatch
+import hashlib
 import os
 import re
 import shutil
 import stat
 import subprocess
 import tempfile
-from dataclasses import dataclass
+import threading
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass, field
 from datetime import date, datetime
 from io import StringIO
 from pathlib import Path
@@ -29,11 +36,50 @@ from pathlib import Path
 import yaml
 from ruamel.yaml import YAML as _RoundTripYAML
 
-from . import config
+from . import config, extract
+from .markdown import parse as parse_structure, version_of
+
+try:
+    import fcntl
+except ImportError:            # non-POSIX: in-process serialisation only
+    fcntl = None
 
 
 class VaultError(RuntimeError):
     """Raised for unsafe paths or impossible operations (surfaced to the client)."""
+
+
+# Sentinel expected_version meaning "the note must not exist yet" (create-only).
+ABSENT = "absent"
+
+
+class BoundTooSmall(VaultError):
+    """A bounded read's max_chars can't hold the first requested line. No
+    content is returned; retry that line with at least `required_max_chars`."""
+
+    def __init__(self, path: str, line: int, required: int, max_chars: int):
+        super().__init__(f"line {line} of {path} needs max_chars >= {required} (got {max_chars})")
+        self.path, self.line, self.required, self.max_chars = path, line, required, max_chars
+
+    def to_dict(self) -> dict:
+        return {"error": "bound_too_small", "path": self.path, "line": self.line,
+                "required_max_chars": self.required, "max_chars": self.max_chars}
+
+
+class VersionConflict(VaultError):
+    """A participating read/write's expected_version didn't match the file.
+    Nothing was written."""
+
+    def __init__(self, rel: str, expected: str, current: str):
+        super().__init__(
+            f"version conflict on {rel}: expected {expected}, current {current}; nothing written"
+        )
+        self.rel, self.expected, self.current = rel, expected, current
+
+    def to_dict(self) -> dict:
+        return {"error": "version_conflict", "path": self.rel,
+                "expected_version": self.expected, "current_version": self.current,
+                "written": False}
 
 
 # --- path safety -------------------------------------------------------------
@@ -68,7 +114,93 @@ def _ensure_allowed(rel: str) -> None:
 
 # --- safe write primitives ---------------------------------------------------
 
-def _atomic_write(full: Path, content: str) -> None:
+_LOCKS: dict[str, threading.Lock] = {}
+_LOCKS_GUARD = threading.Lock()
+
+
+@contextmanager
+def _write_lock(full: Path):
+    """Serialise Cortex's own writers on one note: an in-process lock plus an
+    advisory `flock` on a lock file OUTSIDE the vault (named by a hash of the
+    path, so no note name leaks into the lock dir). Every Cortex vault writer
+    takes it via `_locked`, participating or not. It cannot stop an external
+    editor that doesn't take the same lock — the version re-check just before
+    the rename narrows that window but cannot close it. Without `fcntl`
+    (non-POSIX) only writers in the same process are serialised."""
+    key = str(full)
+    with _LOCKS_GUARD:
+        lk = _LOCKS.setdefault(key, threading.Lock())
+    with lk:
+        if fcntl is None:
+            yield
+            return
+        d = config.lock_dir()
+        d.mkdir(parents=True, exist_ok=True, mode=0o700)
+        lf = d / (hashlib.sha256(key.encode("utf-8")).hexdigest()[:32] + ".lock")
+        fd = os.open(str(lf), os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
+
+
+@contextmanager
+def _locked(*rels: str):
+    """Resolve and lock vault paths for writing; yields their resolved Paths.
+    Locks are taken in a fixed (sorted) order so multi-path writers (move)
+    can't deadlock. After acquiring, every path is resolved AGAIN: if a parent
+    was swapped for a symlink (or anything else changed the mapping) while we
+    waited, the write is refused. A swap after this check is still possible;
+    Cortex then writes to the path it validated, never through a new link."""
+    fulls = [resolve(r) for r in rels]
+    with ExitStack() as stack:
+        for f in sorted(set(fulls), key=str):
+            stack.enter_context(_write_lock(f))
+        for r, f in zip(rels, fulls):
+            if resolve(r) != f:
+                raise VaultError(f"path changed while waiting to write: {r}")
+        yield fulls
+
+
+def _read_current(full: Path) -> bytes | None:
+    return full.read_bytes() if full.is_file() else None
+
+
+def _current_version(data: bytes | None) -> str:
+    return ABSENT if data is None else version_of(data)
+
+
+def _precondition(rel: str, full: Path, expected: str):
+    """Inside the write lock: read the current bytes, enforce `expected`
+    ("" = no check, "absent" = must not exist, "sha256:…" = must match) and
+    return (current_bytes, guard). `guard()` re-reads just before the rename
+    and raises VersionConflict if the file moved underneath us; it is None for
+    non-participating (legacy) writes, which keep their old behaviour."""
+    expected = (expected or "").strip()
+    if expected and expected != ABSENT and not expected.startswith("sha256:"):
+        raise VaultError(f"bad expected_version {expected!r} (use '{ABSENT}' or 'sha256:…')")
+    cur = _read_current(full)
+    if not expected:
+        return cur, None
+    if _current_version(cur) != expected:
+        raise VersionConflict(rel, expected, _current_version(cur))
+
+    def guard() -> None:
+        now = _read_current(full)
+        if now != cur:
+            raise VersionConflict(rel, expected, _current_version(now))
+    return cur, guard
+
+
+def _decode(data: bytes | None) -> str:
+    return "" if data is None else data.decode("utf-8", errors="replace")
+
+
+def _atomic_write(full: Path, content: str, guard=None) -> None:
     """Write `content` to `full` atomically and durably: a temp file in the same
     directory, flushed and fsync'd, then `os.replace`d into place (atomic on
     POSIX), then the parent directory fsync'd so the rename survives a crash. A
@@ -92,6 +224,8 @@ def _atomic_write(full: Path, content: str) -> None:
             os.chmod(tmp, stat.S_IMODE(full.stat().st_mode) if full.exists() else 0o644)
         except OSError:
             pass
+        if guard is not None:
+            guard()            # compare-before-swap: refuse if the file changed
         os.replace(tmp, full)
         # Make the rename itself durable (best-effort; some platforms disallow
         # fsync on a directory fd).
@@ -158,7 +292,6 @@ def iter_notes(folder: str | None = None):
 # --- frontmatter -------------------------------------------------------------
 
 _FM = re.compile(r"^---\n(.*?)\n---\n?", re.DOTALL)
-_HEADING = re.compile(r"^(#{1,6})\s+(.*)$", re.MULTILINE)
 _WIKILINK = re.compile(r"\[\[([^\]|#]+)(?:[#|][^\]]*)?\]\]")
 
 
@@ -234,7 +367,8 @@ def write_bytes(rel: str, data: bytes) -> dict:
     """Write a binary attachment into the vault (path-safe, atomic) — e.g. an
     image pasted into the editor."""
     _ensure_allowed(rel)
-    _atomic_write_bytes(resolve(rel), data)
+    with _locked(rel) as (full,):
+        _atomic_write_bytes(full, data)
     return {"path": rel, "bytes": len(data)}
 
 
@@ -254,17 +388,113 @@ def resolve_readable(path_id: str) -> Path:
     return full
 
 
-def get_section(rel: str, heading: str) -> str:
-    """Return the body under the given ATX heading (matched case-insensitively)."""
-    md = read_note(rel)
-    matches = list(_HEADING.finditer(md))
-    want = heading.strip().lower()
-    for i, m in enumerate(matches):
-        if m.group(2).strip().lower() == want:
-            start = m.end()
-            end = matches[i + 1].start() if i + 1 < len(matches) else len(md)
-            return md[start:end].strip()
-    raise VaultError(f"heading {heading!r} not found in {rel}")
+def _pick_heading(st, rel: str, heading: str, occurrence: int = 0):
+    """The heading named `heading` (title, or full 'A > B' breadcrumb), the
+    `occurrence`-th match in document order (0/1 = first). Deterministic for
+    duplicate headings; headings inside code fences/frontmatter never match."""
+    found = st.find(heading)
+    if not found:
+        raise VaultError(f"heading {heading!r} not found in {rel}")
+    idx = max(int(occurrence or 1), 1)
+    if idx > len(found):
+        raise VaultError(f"heading {heading!r} occurs {len(found)} time(s) in {rel}; "
+                         f"occurrence {idx} does not exist")
+    return found[idx - 1]
+
+
+def get_section(rel: str, heading: str, occurrence: int = 0) -> str:
+    """Return the body under the given ATX heading (matched case-insensitively),
+    up to the next heading of any level. `occurrence` picks among duplicates."""
+    st = parse_structure(read_note(rel))
+    h = _pick_heading(st, rel, heading, occurrence)
+    return "\n".join(st.lines[h.line:h.body_end_line]).strip()
+
+
+def _read_source(path_id: str) -> tuple[Path, bytes]:
+    """Exact bytes of a readable note / external file (path-safe)."""
+    full = resolve_readable(path_id)
+    if full.suffix.lower() not in extract.TEXT_EXTS:
+        raise VaultError(f"not a text file: {path_id}")
+    return full, full.read_bytes()
+
+
+def read_range(path_id: str, start_line: int = 1, end_line: int = 0,
+               max_chars: int = 0, expected_version: str = "") -> dict:
+    """Bounded read of whole lines [start_line, end_line] (1-based, inclusive;
+    end_line 0 = to end of file), stopping before the line that would exceed
+    `max_chars` (0 = no size bound). Always a contiguous prefix of the
+    requested range — never a gap — with `next_start_line` to continue. A single
+    line is never split: if the FIRST requested line alone exceeds `max_chars`,
+    the read is refused (BoundTooSmall, no content) with the required minimum.
+    Pass the returned `version` as `expected_version` on the follow-up call to
+    refuse splicing ranges from two different versions of the file."""
+    start_line, end_line, max_chars = int(start_line), int(end_line or 0), int(max_chars or 0)
+    if start_line < 1 or end_line < 0 or max_chars < 0:
+        raise VaultError("start_line must be >= 1; end_line and max_chars must be >= 0")
+    if end_line and end_line < start_line:
+        raise VaultError(f"end_line {end_line} < start_line {start_line}")
+    _, data = _read_source(path_id)
+    v = version_of(data)
+    if expected_version and expected_version.strip() != v:
+        raise VersionConflict(path_id, expected_version.strip(), v)
+    text = data.decode("utf-8", errors="replace")
+    lines = text.splitlines(keepends=True)
+    total = len(lines)
+    if start_line > total + 1:
+        raise VaultError(f"start_line {start_line} is beyond the end ({total} lines)")
+    req_end = min(end_line or total, total)
+    out: list[str] = []
+    used, last, truncated_by = 0, start_line - 1, None
+    for ln in range(start_line, req_end + 1):
+        s = lines[ln - 1]
+        if max_chars and used + len(s) > max_chars:
+            if not out:                      # the first line alone is too big: refuse,
+                raise BoundTooSmall(path_id, ln, len(s), max_chars)   # never clip
+            truncated_by = "max_chars"
+            break
+        out.append(s)
+        used += len(s)
+        last = ln
+    return {
+        "path": path_id,
+        "version": v,
+        "total_lines": total,
+        "total_chars": len(text),
+        "start_line": start_line,
+        "end_line": last,
+        "requested_end_line": req_end,
+        "returned_lines": max(last - start_line + 1, 0),
+        "returned_chars": used,
+        "truncated": last < req_end,
+        "truncated_by": truncated_by,
+        "next_start_line": last + 1 if last < req_end else None,
+        "eof": last >= total,
+        "content": "".join(out),
+    }
+
+
+def outline(path_id: str, max_headings: int = 0, max_depth: int = 0) -> dict:
+    """Heading outline with line spans and sizes, from the current source.
+    `max_depth` keeps levels <= N; `max_headings` caps the list (0 = no cap)."""
+    _, data = _read_source(path_id)
+    text = data.decode("utf-8", errors="replace")
+    st = parse_structure(text)
+    hs = [h for h in st.headings if not max_depth or h.level <= int(max_depth)]
+    total = len(hs)
+    if max_headings and int(max_headings) > 0:
+        hs = hs[: int(max_headings)]
+    return {
+        "path": path_id,
+        "version": version_of(data),
+        "total_lines": len(st.lines),
+        "total_chars": len(text),
+        "frontmatter": ({"start_line": st.frontmatter[0], "end_line": st.frontmatter[1]}
+                        if st.frontmatter else None),
+        "total_headings": total,
+        "returned_headings": len(hs),
+        "truncated": len(hs) < total,
+        "headings": [h.to_dict() for h in hs],
+    }
 
 
 def metadata(rel: str) -> dict:
@@ -272,13 +502,15 @@ def metadata(rel: str) -> dict:
     full = resolve(rel)
     if not full.exists():
         raise VaultError(f"note not found: {rel}")
-    md = full.read_text(encoding="utf-8", errors="replace")
+    data = full.read_bytes()
+    md = data.decode("utf-8", errors="replace")
     fm, body = split_frontmatter(md)
     st = full.stat()
     return {
         "path": rel,
+        "version": version_of(data),
         "frontmatter": fm,
-        "headings": [m.group(2).strip() for m in _HEADING.finditer(body)],
+        "headings": [h.title for h in parse_structure(md).headings],
         "outgoing_links": sorted(set(_WIKILINK.findall(body))),
         "words": len(body.split()),
         "bytes": st.st_size,
@@ -288,73 +520,120 @@ def metadata(rel: str) -> dict:
 
 # --- write / mutate ----------------------------------------------------------
 
-def write_note(rel: str, content: str, overwrite: bool = True) -> dict:
+def write_note(rel: str, content: str, overwrite: bool = True,
+               expected_version: str = "") -> dict:
+    """Create/overwrite a note. `expected_version` makes it a participating
+    write: "absent" = create-only, "sha256:…" = the note must still be exactly
+    that version; on mismatch nothing is written (VersionConflict)."""
     _ensure_allowed(rel)
-    full = resolve(rel)
-    existed = full.exists()
-    if existed and not overwrite:
-        raise VaultError(f"refusing to overwrite (overwrite=False): {rel}")
-    if existed and full.read_text(encoding="utf-8", errors="replace") == content:
-        # Identical content: skip the .trash backup and the rewrite entirely, so
-        # a repeated identical overwrite doesn't churn .trash or trigger a needless
-        # re-embed. (.trash is not auto-pruned; this keeps it from filling up.)
-        return {"path": rel, "action": "unchanged", "bytes": len(content.encode())}
-    res = {"path": rel, "action": "updated" if existed else "created"}
-    if existed:  # a full overwrite replaces all prior content — keep a recoverable copy
-        res["backup"] = _to_trash(full, move=False)
-    _atomic_write(full, content)
-    res["bytes"] = len(content.encode())
-    return res
+    with _locked(rel) as (full,):
+        cur, guard = _precondition(rel, full, expected_version)
+        existed = cur is not None
+        if existed and not overwrite:
+            raise VaultError(f"refusing to overwrite (overwrite=False): {rel}")
+        if existed and _decode(cur) == content:
+            # Identical content: skip the .trash backup and the rewrite entirely, so
+            # a repeated identical overwrite doesn't churn .trash or trigger a needless
+            # re-embed. (.trash is not auto-pruned; this keeps it from filling up.)
+            return {"path": rel, "action": "unchanged", "bytes": len(content.encode()),
+                    "version": version_of(cur)}
+        if guard is not None:
+            guard()                 # don't even leave a backup for a stale write
+        res = {"path": rel, "action": "updated" if existed else "created"}
+        if existed:  # a full overwrite replaces all prior content — keep a recoverable copy
+            res["backup"] = _to_trash(full, move=False)
+        try:
+            _atomic_write(full, content, guard)
+        except VersionConflict:
+            if "backup" in res:     # undo the backup copy; the write never happened
+                try:
+                    os.unlink(config.VAULT_PATH / res["backup"])
+                except OSError:
+                    pass
+            raise
+        res["bytes"] = len(content.encode())
+        res["version"] = version_of(content.encode("utf-8"))
+        return res
 
 
-def append_note(rel: str, content: str) -> dict:
+def append_note(rel: str, content: str, expected_version: str = "") -> dict:
     _ensure_allowed(rel)
-    full = resolve(rel)
-    existing = full.read_text(encoding="utf-8", errors="replace") if full.exists() else ""
-    sep = "" if (not existing or existing.endswith("\n")) else "\n"
-    new = existing + sep + content
-    _atomic_write(full, new)
-    return {"path": rel, "action": "appended", "bytes": len(new.encode())}
+    with _locked(rel) as (full,):
+        cur, guard = _precondition(rel, full, expected_version)
+        existing = _decode(cur)
+        sep = "" if (not existing or existing.endswith("\n")) else "\n"
+        new = existing + sep + content
+        _atomic_write(full, new, guard)
+    return {"path": rel, "action": "appended", "bytes": len(new.encode()),
+            "version": version_of(new.encode("utf-8"))}
 
 
-def patch_section(rel: str, heading: str, content: str, mode: str = "append") -> dict:
+def _line_offsets(md: str) -> list[int]:
+    """Char offset of the start of each line (as splitlines numbers them), plus
+    a final entry for end-of-text."""
+    offs, pos = [], 0
+    for piece in md.splitlines(keepends=True):
+        offs.append(pos)
+        pos += len(piece)
+    offs.append(pos)
+    return offs
+
+
+def patch_section(rel: str, heading: str, content: str, mode: str = "append",
+                  expected_version: str = "", occurrence: int = 0) -> dict:
     """Insert under an ATX heading. mode: append | prepend | replace.
 
-    Creates the heading at end-of-file if it doesn't exist yet.
+    Creates the heading at end-of-file if it doesn't exist yet. Headings inside
+    code fences or frontmatter are not targets; `occurrence` picks among
+    duplicate headings (default: the first).
     """
     if mode not in ("append", "prepend", "replace"):
         raise VaultError(f"bad mode {mode!r} (append|prepend|replace)")
-    md = read_note(rel)
-    matches = list(_HEADING.finditer(md))
-    want = heading.strip().lower()
-    target = next((m for m in matches if m.group(2).strip().lower() == want), None)
+    _ensure_allowed(rel)
+    with _locked(rel) as (full,):
+        cur, guard = _precondition(rel, full, expected_version)
+        if cur is None:
+            raise VaultError(f"note not found: {rel}")
+        md = _decode(cur)
+        st = parse_structure(md)
+        found = st.find(heading)
+        if not found:  # heading absent -> create it at the end
+            sep = "" if md.endswith("\n") or not md else "\n"
+            md = f"{md}{sep}\n## {heading.strip()}\n\n{content.strip()}\n"
+        else:
+            target = _pick_heading(st, rel, heading, occurrence)
+            offs = _line_offsets(md)
+            body_start = offs[target.line - 1] + len(st.lines[target.line - 1])
+            body_end = offs[target.body_end_line] if target.body_end_line < len(st.lines) else len(md)
+            section_body = md[body_start:body_end]
+            if mode == "replace":
+                new_body = f"\n{content.strip()}\n\n"
+            elif mode == "prepend":
+                new_body = f"\n{content.strip()}\n{section_body.lstrip(chr(10))}"
+            else:  # append
+                new_body = f"{section_body.rstrip()}\n\n{content.strip()}\n\n"
+            md = md[:body_start] + new_body + md[body_end:]
+        _atomic_write(full, md, guard)
+    return {"path": rel, "action": f"patch:{mode}", "heading": heading,
+            "version": version_of(md.encode("utf-8"))}
 
-    if target is None:  # heading absent -> create it at the end
-        sep = "" if md.endswith("\n") or not md else "\n"
-        md = f"{md}{sep}\n## {heading.strip()}\n\n{content.strip()}\n"
-    else:
-        idx = matches.index(target)
-        body_start = target.end()
-        body_end = matches[idx + 1].start() if idx + 1 < len(matches) else len(md)
-        section_body = md[body_start:body_end]
-        if mode == "replace":
-            new_body = f"\n{content.strip()}\n\n"
-        elif mode == "prepend":
-            new_body = f"\n{content.strip()}\n{section_body.lstrip(chr(10))}"
-        else:  # append
-            new_body = f"{section_body.rstrip()}\n\n{content.strip()}\n\n"
-        md = md[:body_start] + new_body + md[body_end:]
 
-    _atomic_write(resolve(rel), md)
-    return {"path": rel, "action": f"patch:{mode}", "heading": heading}
-
-
-def set_frontmatter(rel: str, key: str, value) -> dict:
+def set_frontmatter(rel: str, key: str, value, expected_version: str = "") -> dict:
     """Set one frontmatter property, preserving the rest of the YAML block's
     formatting and comments (round-tripped via ruamel — no reflow of untouched
     keys)."""
     _ensure_allowed(rel)
-    md = read_note(rel)
+    with _locked(rel) as (full,):
+        cur, guard = _precondition(rel, full, expected_version)
+        if cur is None:
+            raise VaultError(f"note not found: {rel}")
+        new_md = _with_property(_decode(cur), key, value)
+        _atomic_write(full, new_md, guard)
+    return {"path": rel, "action": "frontmatter", "set": {key: value},
+            "version": version_of(new_md.encode("utf-8"))}
+
+
+def _with_property(md: str, key: str, value) -> str:
     m = _FM.match(md)
     if m:
         y = _RoundTripYAML()
@@ -368,16 +647,15 @@ def set_frontmatter(rel: str, key: str, value) -> dict:
         new_md = f"---\n{buf.getvalue().rstrip(chr(10))}\n---\n{md[m.end():]}"
     else:
         new_md = f"---\n{key}: {value}\n---\n{md}"
-    _atomic_write(resolve(rel), new_md)
-    return {"path": rel, "action": "frontmatter", "set": {key: value}}
+    return new_md
 
 
 def delete_note(rel: str) -> dict:
     _ensure_allowed(rel)
-    full = resolve(rel)
-    if not full.exists():
-        raise VaultError(f"note not found: {rel}")
-    trashed = _to_trash(full, move=True)  # recoverable: moved to .trash, not unlinked
+    with _locked(rel) as (full,):
+        if not full.exists():
+            raise VaultError(f"note not found: {rel}")
+        trashed = _to_trash(full, move=True)  # recoverable: moved to .trash, not unlinked
     return {"path": rel, "action": "deleted", "trashed": trashed}
 
 
@@ -387,13 +665,15 @@ def move_note(src: str, dst: str, update_links: bool = True) -> dict:
     lookahead also covers `[[Note|alias]]` and `[[Note#heading]]`)."""
     _ensure_allowed(src)
     _ensure_allowed(dst)
-    s, d = resolve(src), resolve(dst)
-    if not s.exists():
-        raise VaultError(f"note not found: {src}")
-    if d.exists():
-        raise VaultError(f"destination exists: {dst}")
-    d.parent.mkdir(parents=True, exist_ok=True)
-    s.rename(d)
+    with _locked(src, dst) as (s, d):        # both ends, in a fixed order
+        if not s.exists():
+            raise VaultError(f"note not found: {src}")
+        if d.exists():
+            raise VaultError(f"destination exists: {dst}")
+        d.parent.mkdir(parents=True, exist_ok=True)
+        s.rename(d)
+    # Link rewiring takes each other note's own lock, after the move's locks
+    # are released (no nested multi-note locking).
 
     rewired = 0
     if update_links:
@@ -408,15 +688,15 @@ def move_note(src: str, dst: str, update_links: bool = True) -> dict:
                           f"[[{new_path}"))
         if forms:
             for note_rel in iter_notes():
-                p = resolve(note_rel)
-                txt = p.read_text(encoding="utf-8", errors="replace")
-                out, n = txt, 0
-                for pat, repl in forms:
-                    out, c = pat.subn(repl, out)
-                    n += c
-                if n:
-                    _atomic_write(p, out)
-                    rewired += n
+                with _locked(note_rel) as (p,):
+                    txt = p.read_text(encoding="utf-8", errors="replace")
+                    out, n = txt, 0
+                    for pat, repl in forms:
+                        out, c = pat.subn(repl, out)
+                        n += c
+                    if n:
+                        _atomic_write(p, out)
+                        rewired += n
     return {"src": src, "dst": dst, "action": "moved", "links_rewired": rewired}
 
 
@@ -462,22 +742,51 @@ class TextHit:
     path: str
     line: int
     text: str
+    # Context from the SAME read of the file as the match (never the index).
+    heading: str = ""                          # "Parent > Child" breadcrumb
+    heading_path: list[str] = field(default_factory=list)
+    heading_line: int | None = None
+    heading_ordinal: int | None = None
+    in_frontmatter: bool = False
+    in_code: bool = False
+    version: str = ""
+
+    def to_dict(self) -> dict:
+        return {"path": self.path, "line": self.line, "text": self.text,
+                "heading": self.heading, "heading_path": self.heading_path,
+                "heading_line": self.heading_line, "heading_ordinal": self.heading_ordinal,
+                "in_frontmatter": self.in_frontmatter, "in_code": self.in_code,
+                "version": self.version, "source": "file"}
 
 
 def search_text(query: str, regex: bool = False, case_sensitive: bool = False,
                 folder: str | None = None, k: int = 50) -> list[TextHit]:
-    """Literal or regex grep across vault markdown. Returns path:line matches."""
+    """Literal or regex grep across vault markdown. Returns path:line matches,
+    each with its enclosing heading and the version of the bytes it came from."""
     flags = 0 if case_sensitive else re.IGNORECASE
     pat = re.compile(query if regex else re.escape(query), flags)
     hits: list[TextHit] = []
     for rel in iter_notes(folder):
         try:
-            text = resolve(rel).read_text(encoding="utf-8", errors="replace")
+            data = resolve(rel).read_bytes()
         except OSError:
             continue
+        text = data.decode("utf-8", errors="replace")
+        st = None
         for i, line in enumerate(text.splitlines(), 1):
             if pat.search(line):
-                hits.append(TextHit(path=rel, line=i, text=line.strip()[:200]))
+                if st is None:              # parse once, only for files that hit
+                    st = parse_structure(text)
+                    v = version_of(data)
+                h = st.heading_at(i)
+                hits.append(TextHit(
+                    path=rel, line=i, text=line.strip()[:200],
+                    heading=h.breadcrumb if h else "", heading_path=h.path if h else [],
+                    heading_line=h.line if h else None,
+                    heading_ordinal=h.ordinal if h else None,
+                    in_frontmatter=st.in_frontmatter(i), in_code=i in st.code_lines,
+                    version=v,
+                ))
                 if len(hits) >= k:
                     return hits
     return hits
