@@ -12,7 +12,7 @@ The released Python server exposes 37 tools over the Model Context Protocol (MCP
 
 For example, to check a revised delivery date, search for the project name with `search_text`, inspect the matching headings with `get_outline` and read the decision with `get_note_range`. Follow the note's links to check for a later update. If you save a correction, pass the version you read so a concurrent edit can be detected.
 
-**Development status** — [PR #10](https://github.com/RuralNative/Noema/pull/10) is unmerged. The [development setup](#development-setup) below applies to the PR branch only.
+**Development status** — [PR #10](https://github.com/RuralNative/Noema/pull/10) has merged into `main`. The [development setup](#development-setup) below applies to unreleased source on `main`.
 
 | Behavior | Released v0.2.0 | Development source |
 | --- | --- | --- |
