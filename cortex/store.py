@@ -367,6 +367,8 @@ def _rank(db, vector, k, *, allowed=None, terms=None):
     identity = embed.model_identity(refresh=True)
     if not embed.is_verifiable(identity):
         raise RuntimeError("cannot verify model identity")
+    if isinstance(vector, embed._QueryVector) and vector.identity != identity:
+        raise RuntimeError("query model changed before search")
     k = max(1, min(k, 100))
     pool = max(20, k*4)
     checked = {}

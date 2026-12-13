@@ -1,12 +1,22 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 — Noema
+
+Noema retains the `cortex` distribution, import, console scripts and MCP
+server name. The CLI version banner and profile now identify
+`RuralNative/Noema`. See the [upgrade checklist](docs/MIGRATION.md) before
+opening an older index or granting write access.
 
 - Added automatic, bounded, source-verified lexical request context for cooperating Python hosts.
 - Added a vault-bound SQLite catalog, source line references and a provider-free indexing mode.
 - Changed defaults to read-only notes and explicit semantic, network, generation and HTTP capabilities. The watcher runs separately and retries settled work.
 - Hardened path checks, backups, attachments, move/delete preconditions and inherited client writes. Disabled automatic bulk link rewriting and implicit semantic graph startup.
-- Aligned Markdown sections, YAML boundaries and anchor checks. Added bounded synthetic measurements and regressions. See the README for upgrade and rollback requirements.
+- Aligned Markdown sections, YAML boundaries and anchor checks. Added bounded synthetic measurements and regressions.
+- Prioritized complementary passages, table identifiers and properties. Added limited historical pairing, ambiguity and weak-field warnings, and an experimental stricter field filter.
+- Reduced repeated ranking, range lookups and path resolution within a request. Added a short SQLite busy wait and failure reasons. Timing gains vary by workload.
+- Added optional, scoped query-vector reuse for manual semantic searches with live provider identity checks.
+- Kept all 37 MCP tool names. Added optional version checks for moves, deletes and template targets. Moves default to leaving links alone and refuse automatic rewrites.
+- Kept schema 2 and introduced catalog revision 1. Pre-catalog rows need an explicit rebuild before retrieval. Use a separate database and preserve the old one for rollback.
 
 ## 0.2.0 — first release of the RuralNative fork
 

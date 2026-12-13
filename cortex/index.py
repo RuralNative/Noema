@@ -469,7 +469,7 @@ def search(query: str, k: int) -> None:
 def main(argv=None) -> int:
     from . import __version__
     p = argparse.ArgumentParser(prog="cortex.index")
-    p.add_argument("--version", action="version", version=f"RuralNative/cortex {__version__}")
+    p.add_argument("--version", action="version", version=f"RuralNative/Noema {__version__}")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     b = sub.add_parser("build", help="index new/changed notes")
@@ -495,7 +495,7 @@ def main(argv=None) -> int:
 
     args = p.parse_args(argv)
     if args.cmd == "profile":
-        print(json.dumps({"project": "RuralNative/cortex", "version": __version__,
+        print(json.dumps({"project": "RuralNative/Noema", "version": __version__,
                           "schema": store.SCHEMA_VERSION, "catalog": store.CATALOG,
                           "capabilities": sorted(config.CAPABILITIES), "exec_flag": config.ALLOW_EXEC}))
     elif args.cmd == "build":
