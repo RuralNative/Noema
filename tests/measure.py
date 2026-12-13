@@ -74,6 +74,87 @@ def fixture(n):
     return cases
 
 
+def selection_fixture(root):
+    """Portable multi-window and metadata controls, separate from the scale scores."""
+    keys = [f"F{n}" for n in range(80)]
+    keys[29] = "F-29"
+    notes = {
+        "Gauge.md": "# Lake soundings\nNorth basin survey.\n| Buoy | Depth (m) | Comment |\n"
+                    "| --- | --- | --- |\n" +
+                    "".join(f"| {key} | {i + 4} | Sounding by the eastern boundary |\n"
+                            for i, key in enumerate(keys)),
+        "Trail.md": "---\naliases: [Dovetail]\n---\n# Paths\nThe ridge path reaches [[Rest]].\n"
+                    "## Route\nThe ridge path ends at the beacon.\n",
+        "Rest.md": "Dovetail hikers rest at the spring.\n",
+        "Votes.md": "# Meadow budget\n## Drafts\nThe council recorded two proposals.\n"
+                    "## Red\nThe meadow budget red draft totals 19.\n"
+                    "## Blue\nThe meadow budget blue draft totals 27.\n",
+    }
+    for i in range(6):
+        notes[f"Log{i}.md"] = (f"North basin survey notes {i}. Meadow budget planning. "
+                                f"See [[Trail]] for the ridge path.\n")
+    for path, text in notes.items():
+        (root / path).write_bytes(text.encode())
+    return [
+        ("North basin survey F63 depth with units", [("Gauge.md", "Depth (m)"), ("Gauge.md", "| F63 | 67 |")]),
+        ("North basin survey F-29 depth with units", [("Gauge.md", "Depth (m)"), ("Gauge.md", "| F-29 | 33 |")]),
+        ("Where does the Dovetail ridge path end?", [("Trail.md", "aliases: [Dovetail]"), ("Trail.md", "beacon")]),
+        ("Compare the red and blue meadow budget drafts", [("Votes.md", "totals 19"), ("Votes.md", "totals 27")]),
+    ]
+
+
+def selection_check():
+    """Separate diagnostic for complementary evidence, with exact citations."""
+    cases = selection_fixture(config.VAULT_PATH)
+    calls.clear()
+    with patch.object(config, "CAPABILITIES", {"recall"}):
+        if not index.build(quiet=True)["complete"]:
+            raise AssertionError("incomplete selection build")
+        client = recall.Client("bench", config.VAULT_PATH)
+        results = []
+        for query, spans in cases:
+            ctx = client.dispatch(query, lambda _, c: c)
+            score = grade(ctx, {})
+            score["errors"].pop("irrelevant", None)
+            missing = [(p, text) for p, text in spans if not any(
+                row["path"] == p and text in row["text"] for row in ctx["evidence"])]
+            results.append(dict(request=query, status=ctx["status"], required=len(spans),
+                                missing=missing, chars=score["chars"], errors=score["errors"]))
+        if calls:
+            raise AssertionError("unexpected provider activity")
+        return results
+
+
+def field_check():
+    """Portable field checks, separate from the timed scale workload."""
+    notes = {
+        "Drum.md": "# Brass drum\n| Key | Pitch (Hz) |\n| --- | --- |\n| D1 | 100 |\n",
+        "Race.md": "# Pine race\nPine race is held at the park.\n",
+        "Rival.md": "# Lime race\nLime race costs £7.\n",
+        "Pass.md": "One valley pass takes six tickets. Children need only two.\n",
+    }
+    for name, body in notes.items():
+        (config.VAULT_PATH / name).write_bytes(body.encode())
+    cases = [
+        ("Who owns the brass drum?", {}),
+        ("What is the price of Pine race?", {}),
+        ("What is the price of Lime race?", {"Rival.md": "£7"}),
+        ("How much is one valley pass?", {"Pass.md": "six tickets. Children need only two"}),
+    ]
+    calls.clear()
+    with patch.object(config, "CAPABILITIES", {"recall"}):
+        if not index.build(quiet=True)["complete"]:
+            raise AssertionError("incomplete field build")
+        client = recall.Client("bench", config.VAULT_PATH)
+        results = {}
+        for query, expected in cases:
+            ctx = client.dispatch(query, lambda _, c: c)
+            results[query] = dict(grade(ctx, expected), reason=ctx.get("reason"))
+        if calls:
+            raise AssertionError("unexpected provider activity")
+    return results
+
+
 def grade(context, expected):
     rows = context["evidence"]
     found, errors, selected = set(), Counter(), []
@@ -113,6 +194,29 @@ def quality(cases):
                 duplicate_rate=sum(c["duplicate"] for c in rows)/selected if selected else None,
                 abstentions=sum(c["abstained"] for c in negatives), negatives=len(negatives),
                 statuses=dict(Counter(c["status"] for c in rows)), errors=dict(errors))
+
+
+def strict_cost():
+    """Extra raw dispatch samples after the scale workload, with live exclusion changes."""
+    client = recall.Client("bench", config.VAULT_PATH)
+    results = defaultdict(list)
+    rules = config.IGNORE_GLOBS
+    with patch.object(embed, "_request", side_effect=AssertionError("unexpected provider")) as provider:
+        for i in range(REPS+1):
+            for label, query in (("small", "North relay launch"), ("dense", "Routine garden update"),
+                                 ("excluded", "Routine garden update")):
+                extra = ["Archive.md", "Logs/**"] if label == "excluded" else []
+                with patch.object(config, "IGNORE_GLOBS", rules + extra):
+                    start = time.perf_counter_ns()
+                    ctx = client.dispatch(query, lambda _, result: result)
+                    ms = (time.perf_counter_ns()-start)/1e6
+                    paths = [row["path"] for row in ctx["evidence"]]
+                    if extra and any(p == "Archive.md" or p.startswith("Logs/") for p in paths):
+                        raise AssertionError("excluded source returned")
+                    results[label].append(dict(repeat=i, ms=ms, picked=len(paths), status=ctx["status"]))
+        if provider.called:
+            raise AssertionError("unexpected provider")
+    return dict(results)
 
 
 def measure(n):
@@ -233,4 +337,17 @@ if __name__ == "__main__":
                 config.VAULT_PATH = Path(d).resolve() / "vault"
                 config.DB_PATH = Path(d) / ".state" / "test.db"
                 output["runs"].append(measure(size))
+                if recall:
+                    output["runs"][-1]["strict_cost"] = strict_cost()
+        if recall:
+            with tempfile.TemporaryDirectory() as d:
+                config.VAULT_PATH = Path(d).resolve() / "vault"
+                config.VAULT_PATH.mkdir()
+                config.DB_PATH = Path(d) / ".state" / "test.db"
+                output["selection"] = selection_check()
+            with tempfile.TemporaryDirectory() as d:
+                config.VAULT_PATH = Path(d).resolve() / "vault"
+                config.VAULT_PATH.mkdir()
+                config.DB_PATH = Path(d) / ".state" / "test.db"
+                output["fields"] = field_check()
     print(json.dumps(output, indent=2))

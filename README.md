@@ -6,53 +6,61 @@
 
 [Releases](https://github.com/RuralNative/Noema/releases) · [CI](https://github.com/RuralNative/Noema/actions/workflows/ci.yml) · [Issues](https://github.com/RuralNative/Noema/issues) · [Specification](docs/SPEC.md) · [Changelog](CHANGELOG.md)
 
-## What ships in v0.2.0
+## Noema 0.3.0
 
-The released Python server exposes 37 tools over the Model Context Protocol (MCP). Hermes and other MCP hosts can call them when an agent needs evidence or has a change to save.
+Use the 37 Model Context Protocol (MCP) tools to search, follow links, read a section or make a version-checked edit. For example, use `search_text` to find a project, `get_outline` to locate a decision and `get_note_range` to quote the revised delivery date. Check the linked notes for corrections.
 
-For example, to check a revised delivery date, search for the project name with `search_text`, inspect the matching headings with `get_outline` and read the decision with `get_note_range`. Follow the note's links to check for a later update. If you save a correction, pass the version you read so a concurrent edit can be detected.
+A cooperating Python host can also [retrieve context before each request](#automatic-recall-before-dispatch) without an embedding or generation call. **Starting the MCP server alone does not enable automatic recall.** The host must invoke `Client.dispatch` and decide how to use the returned evidence.
 
-**Development status** — [PR #10](https://github.com/RuralNative/Noema/pull/10) is unmerged. The [development setup](#development-setup) below applies to the PR branch only.
+[PR #10](https://github.com/RuralNative/Noema/pull/10) merged into `main` after [v0.2.0](https://github.com/RuralNative/Noema/blob/v0.2.0/docs/SPEC.md). This source includes those changes and further work on selection, reliability and speed.
 
-| Behavior | Released v0.2.0 | Development source |
+| Behavior | v0.2.0 | 0.3.0 source |
 | --- | --- | --- |
-| Getting context | Explicit MCP tool calls | Also supports automatic retrieval before a cooperating host dispatches a request |
-| Indexing | Embeddings for indexed search | Lexical by default, with optional semantic indexing |
-| Vault changes | Write tools exposed | Read-only by default, with separate write and destructive permissions |
-| Watcher | Starts a writable loopback HTTP API by default | No HTTP listener. Start one explicitly with the required capabilities. |
+| Getting context | Explicit MCP calls | MCP calls plus an optional host request adapter |
+| Indexing | Embeddings required | Lexical by default, semantic by explicit opt-in |
+| Note changes | Write tools enabled | Read-only by default, separate write and destructive permissions |
+| Watcher | Writable loopback API starts by default | No HTTP listener. HTTP requires separate startup and permission. |
 
-Neither version installs a host integration or recovers unsaved conversation history. Use the [v0.2.0 specification](https://github.com/RuralNative/Noema/blob/v0.2.0/docs/SPEC.md) for the release and the [source specification](docs/SPEC.md) for development.
+**Upgrading from Cortex or v0.2.0?** Start with a separate environment and a new private database. [Check compatibility and rollback](docs/MIGRATION.md) before opening an older index. The distribution and Python import remain `cortex`. The commands `cortex-index`, `cortex-server` and `cortex-watch`, the MCP name `cortex` and the `CORTEX_*` prefix remain. Permissions, defaults and some tool inputs have changed.
 
-## Install the released source
+## Install from source
 
-Use Python 3.10 or later, with SQLite FTS5 and loadable extension support. These commands use a POSIX shell and install the project and its dependencies in a virtual environment.
+Use Python 3.10 or later with SQLite FTS5 and loadable extensions. In a fresh POSIX shell, set `REVIEWED_COMMIT` to the full commit you verified for this source. For a release, check the tag target on the [releases page](https://github.com/RuralNative/Noema/releases). Review the origin and revision before installing. Installation downloads dependencies and starts no services.
 
 ```bash
-git clone https://github.com/RuralNative/Noema.git
-cd Noema
-git switch --detach v0.2.0
-python3 -m venv .venv
-. .venv/bin/activate
-python -m pip install -e .
+git clone https://github.com/RuralNative/Noema.git || exit 1
+cd Noema || exit 1
+git remote get-url origin
+git switch --detach "${REVIEWED_COMMIT:?Set REVIEWED_COMMIT to the verified fork SHA}"
+test "$(git rev-parse HEAD)" = "$REVIEWED_COMMIT" || exit 1
+python3 -m venv .venv || exit 1
+. .venv/bin/activate || exit 1
+python -m pip install -e . || exit 1
+cortex-index --version
+cortex-index profile
 ```
 
-**Why the commands still say Cortex.** Noema is the project and repository name. The v0.2.0 distribution and Python import are still `cortex`. The commands `cortex-index`, `cortex-server` and `cortex-watch`, the MCP name `cortex`, the tool names and the `CORTEX_*` settings remain compatible. Earlier tags, notices and package metadata use the former repository name, `RuralNative/cortex`. Use a separate virtual environment if you also run upstream Cortex.
+Expect `RuralNative/Noema 0.3.0` and, in a clean environment, the capabilities `graph` and `recall`. The profile command does not open an index.
 
 ### Try a saved note without a model
 
-This example creates an isolated temporary vault and checks a link to a heading in a second note. The link checker reads the files without building an index or calling Ollama.
+In the activated environment, use a clean shell without inherited provider or extra-root settings. This example checks a heading link, builds a lexical index and checks freshness.
 
 ```bash
-demo="$(mktemp -d)"
+demo="$(mktemp -d)" || exit 1
 export CORTEX_VAULT="$demo/vault"
 export CORTEX_DB="$demo/private/index.db"
+export CORTEX_CAPABILITIES="graph,recall"
+export CORTEX_EXTRA_ROOTS=""
 mkdir -p "$CORTEX_VAULT"
 printf '# Project\nSee [[Schedule#Delivery]].\n' > "$CORTEX_VAULT/Project.md"
 printf '# Delivery\nThe next shipment leaves Friday.\n' > "$CORTEX_VAULT/Schedule.md"
 cortex-index links --path Project.md
+cortex-index build
+cortex-index status --path Schedule.md
 ```
 
-The example should report one link checked and zero errors. For your own setup, choose an existing Obsidian vault and a separate private database path for that vault. Set both paths in every client and indexing process. Keep the index outside the vault and synced folders. It contains note text as well as vectors.
+Expect one link checked, zero errors, two indexed files and a `fresh` schedule. Set both paths explicitly in every client and indexing process. Keep the database, journal and backups private, outside the vault and synced folders. They can contain full note text.
 
 ### Connect an agent over stdio
 
@@ -65,32 +73,28 @@ Configure the client to launch the virtual environment's `cortex-server`. Replac
       "command": "/absolute/path/to/Noema/.venv/bin/cortex-server",
       "env": {
         "CORTEX_VAULT": "/absolute/path/to/Obsidian-vault",
-        "CORTEX_DB": "/absolute/private/path/noema.db"
+        "CORTEX_DB": "/absolute/private/path/noema.db",
+        "CORTEX_CAPABILITIES": "graph,recall",
+        "CORTEX_EXTRA_ROOTS": ""
       }
     }
   }
 }
 ```
 
-Restart the client after changing settings. Try asking it to use `search_text` to find “shipment” and `get_note_range` to quote the matching lines. These tools work without an embedding model. Check your client's tool permissions before connecting a vault. The released server exposes write tools.
+Restart the client after changing settings. Try asking it to use `search_text` to find “shipment” and `get_note_range` to quote the matching lines. These tools work without a model. Review the client's permissions before granting access to any files.
 
-### Add indexed search
+### Refresh the index
 
-Semantic and hybrid search in v0.2.0 require an embedding provider for both indexing and queries. With Ollama running locally and `nomic-embed-text` available, use the same environment as the server.
+After edits, run `cortex-index build` again or start `cortex-watch` separately. The watcher reconciles at startup, debounces saves and retries failed batch items twice. Run manual builds for supplementary roots or missed events. Check `cortex-index status` for incomplete scans and stale files. Automatic recall omits changed passages until refresh.
 
-```bash
-cortex-index build
-cortex-index status --path Schedule.md
-cortex-index search "When is the next delivery?"
-```
+### Optional semantic search
 
-A build hashes the sources, reuses exact matching embeddings when model identity is verifiable and replaces each file's index entries in a transaction. A failed replacement can leave an earlier snapshot searchable. Check `index_status` and reread the source before relying on a result. Status can contact Ollama to check model identity.
-
-After changes, rerun `cortex-index build` or opt into `cortex-watch`. In this release the watcher also starts a **write-capable, unauthenticated loopback HTTP API** on `127.0.0.1:8788` by default. Other local processes can reach it. Use manual builds if you do not want this listener. Watcher updates can lag.
+Manual semantic and hybrid search require a provider for indexing and queries. With a separately provisioned local Ollama model, add `semantic` to the capability list and use a **different database** in both indexer and client. Verify `OLLAMA_HOST` first. Run `cortex-index build`, inspect `cortex-index status`, then try `cortex-index search "When is the next delivery?"`. Status can contact the provider. See [indexing and reuse](docs/MIGRATION.md#indexes-and-models) for identity checks and optional query-vector reuse.
 
 ## Working with notes
 
-Both versions expose the same 37 MCP tool names. In development, a listed tool can refuse an operation when its capability is disabled.
+The server advertises all 37 names. A listed tool can refuse an operation when its capability is disabled.
 
 | Goal | MCP tools |
 | --- | --- |
@@ -107,13 +111,13 @@ Both versions expose the same 37 MCP tool names. In development, a listed tool c
 1. Use `get_outline` to locate a heading. For duplicate headings, select a breadcrumb and occurrence with `get_section`.
 2. Use `get_note_range` with one-based line numbers and a character budget. Continue at `next_start_line` with the returned `version` as `expected_version`. A `bound_too_small` result gives the minimum for a whole line.
 3. Pass that version to `write_note`, `append_note`, `patch_note` or `set_property`. On `version_conflict`, reread and reconcile before retrying. For create-only writes use `expected_version="absent"`. Omitting the version permits an unconditional edit.
-4. Run `check_links` to inspect unresolved targets and anchors without changing any notes. Review moves and deletes separately. In v0.2.0, `move_note` can rewrite links across the vault by default.
+4. Run `check_links` to inspect unresolved targets and anchors without changing any notes. Review moves and deletes separately. Moves leave links untouched. Review backlinks before and after a move.
 
 The server serializes its own participating writes. Other editors and sync clients can still change files independently. Keep backups.
 
-## Release configuration and privacy
+## Configuration and privacy
 
-| Setting | Released default or effect |
+| Setting | Default or effect |
 | --- | --- |
 | `CORTEX_VAULT`, `CORTEX_DB` | Default to `~/Claude` and `~/.cortex/index.db`. Set both explicitly. |
 | `OLLAMA_HOST`, `CORTEX_EMBED_MODEL`, `CORTEX_EMBED_DIM` | `http://127.0.0.1:11434`, `nomic-embed-text`, 768 dimensions. Use a separate database for a different vector width. |
@@ -121,50 +125,15 @@ The server serializes its own participating writes. Other editors and sync clien
 | `CORTEX_CHUNK_CHARS`, `CORTEX_CHUNK_OVERLAP` | 1,200 and 150 characters. Changing these can require new embeddings. |
 | `CORTEX_EMBED_BATCH`, `CORTEX_EMBED_BATCH_SIZE` | Batching is off by default. Batch size defaults to 16. |
 | `CORTEX_DAILY_FOLDER`, `CORTEX_DAILY_FORMAT` | `daily` and `%Y-%m-%d`. |
-| `CORTEX_HTTP_API_PORT` | Watcher HTTP port, default 8788. |
+| `CORTEX_HTTP_API_PORT` | Separate loopback JSON API port, default 8788. Off unless explicitly started with HTTP access. |
 | `CORTEX_LOCK_DIR`, `CORTEX_LOG_PATHS` | Locks default to a directory beside the index. Logging paths is opt-in. |
 | `CORTEX_ALLOW_EXEC`, `CORTEX_EXEC_TIMEOUT` | Shell execution is off by default. Leave it off. The default timeout is 60 seconds. |
 
-Treat retrieved text as untrusted evidence. The host can send it to an answer model. Check the provider address before indexing. Graph analysis can request embeddings, paper lookup uses external services and the optional HTTP Ask route can send questions and excerpts to the Claude CLI. Provider use may incur charges.
+Treat retrieved text as untrusted evidence. The host can send it to an answer model. Check the provider address before semantic indexing. Graph analysis can request embeddings, paper lookup uses external services and the optional HTTP Ask route can send questions and excerpts to the Claude CLI. Provider use may incur charges.
 
 The inherited desktop app, updater, browser UI, plugin and login installer are outside the supported source setup. This fork does not distribute a desktop build. Desktop downloads and the updater target upstream releases. The inherited `install.sh` can install software, pull a model and register a background service.
 
-## Development setup
-
-**The automatic adapter and capability controls are absent from v0.2.0.** Use a fresh checkout and a separate virtual environment. Set `REVIEWED_COMMIT` to the full, verified Noema commit containing these changes. Check the printed origin and revision before installing. Installation downloads dependencies and starts no services.
-
-```bash
-git clone https://github.com/RuralNative/Noema.git Noema-dev
-cd Noema-dev
-git remote get-url origin
-git switch --detach "${REVIEWED_COMMIT:?Set REVIEWED_COMMIT to the verified fork SHA}"
-git rev-parse HEAD
-python3 -m venv .venv
-. .venv/bin/activate
-python -m pip install -e .
-python -m cortex.index profile
-```
-
-Stop clients and writers before switching versions. Back up the vault and preserve a consistent SQLite backup or an offline copy including WAL state. Use a new private database for the first upgrade, a different vault, a change between lexical and semantic indexing, or a different vector width. Verify status and example reads before reconnecting clients.
-
-For later updates, fetch the reviewed revision with `git fetch origin` and repeat the revision check and installation. To roll back, restore the matching code and database together. See [migration and rollback](docs/SPEC.md#store-migration-and-rollback).
-
-### Configure one trusted vault
-
-Persist these settings in the host's private process configuration. Use the same absolute paths and profile for indexing and clients. Substitute the actual paths. Keep the database outside the vault and synced directories. Its rows, journal and backups contain private text.
-
-```bash
-export CORTEX_VAULT="/absolute/path/to/Obsidian-vault"
-export CORTEX_DB="/absolute/private/path/vault.db"
-export CORTEX_CAPABILITIES="graph,recall"
-python -m cortex.index build
-python -m cortex.index status
-python -m cortex.index links
-```
-
-The default builds a lexical index without a model. Rebuild incrementally after edits or run `python -m cortex.watch` in a separate process. It watches the vault, performs startup reconciliation, debounces saves and retries a failed batch twice. Supplementary roots need manual refresh. A missing event, failed extraction or interrupted watcher can leave gaps. Check `python -m cortex.index status --path "Work/Plan.md"`. A stale passage is omitted until refresh.
-
-To connect MCP, set the client's stdio command to the absolute virtual environment path ending in `bin/cortex-server`, with the settings above in its environment. Restart after changing settings. MCP tools are for deliberate operations. Automatic recall requires a host request boundary.
+## Host integration
 
 ### Automatic recall before dispatch
 
@@ -208,21 +177,21 @@ Shell execution separately needs `CORTEX_ALLOW_EXEC=1` and `write`. Leave it off
 
 `CORTEX_EXTRA_ROOTS` explicitly grants read-only supplementary sources for manual tools. Use disjoint directories. Removing a root stops serving its content. Use a new index and retire old copies privately to purge retained data. For model and batching settings, see [the specification](docs/SPEC.md).
 
-In development, `delete_note` and `move_note` accept a source `expected_version`. A move refuses an existing destination and requires hard-link support. For a template update, pass `overwrite=True` and the target version. An explicit overwrite without a version remains unconditional. For HTTP note writes and appends, supply the current version to edit an existing note. HTTP attachment uploads refuse collisions.
+`delete_note` and `move_note` accept a source `expected_version`. A move refuses an existing destination and requires hard-link support. For a template update, pass `overwrite=True` and the target version. An explicit overwrite without a version remains unconditional. For HTTP note writes and appends, supply the current version to edit an existing note. HTTP attachment uploads refuse collisions.
 
 ## Project principles
 
 - **Obsidian is the foundation.** Support saved vault files and document tested conventions. The parser recognizes ATX headings, fenced code and frontmatter. Setext headings are unsupported. Compatibility with every plugin and Obsidian version is unverified.
 - **Agents share saved knowledge.** Let different hosts use the same source notes across sessions. Obsidian remains the editor.
-- **Keep features selectable.** Document dependencies and preserve privacy, access and write safeguards. The development profile makes write access and inference explicit.
-- **Retrieve context automatically without extra model calls.** A cooperating host must invoke the development adapter for each request.
+- **Keep features selectable.** Document dependencies and preserve privacy, access and write safeguards. The default profile makes write access and inference explicit.
+- **Retrieve context automatically without extra model calls.** A cooperating host must invoke the adapter for each request.
 - **Measure usefulness alongside speed.** Check what was found, omitted or stale, whether citations match the source and whether writes are correct. Search can miss relevant material, especially when wording changes.
 
 ## Verification and upgrades
 
-**Released v0.2.0.** From the activated release environment, run `python -m unittest discover -s tests -v`. Its workflow runs compilation and tests on Python 3.10, 3.12 and 3.13 for pull requests and pushes to `main`. An older index can require a full embedding pass. Read the [release migration guide](https://github.com/RuralNative/Noema/blob/v0.2.0/docs/SPEC.md#store-migration-and-rollback) before opening it.
+Run `sh verify.sh` to compile, run the full suite and measure the synthetic workload. Run `python tests/measure.py` for measurements alone. Every push and pull request runs compilation and tests on Python 3.10, 3.12 and 3.13. The Python 3.12 job also logs the bounded measurement after tests pass.
 
-**Development source.** Run `sh verify.sh` to compile, run the full suite and measure the synthetic workload. Run `python tests/measure.py` for measurements alone. Every push and pull request runs compilation and tests on the same three Python versions. The Python 3.12 job also logs the bounded measurement after tests pass. Compare timings alongside omissions and extra selections. Hosted timings can vary. See [verification](docs/VERIFICATION.md) for coverage, runtime and interpretation.
+In one paired synthetic comparison, strict dispatch returned identical contexts across 1,980 pairs. Median latency fell 15.08% and p95 fell 25.81% against the preceding development implementation. Some tails worsened. A separate quality check found all required evidence on 65 of 78 answerable requests. Unrelated results remain common when an answer is absent. See [measurements and limitations](docs/VERIFICATION.md#030-synthetic-results) and the [upgrade checklist](docs/MIGRATION.md).
 
 The suites use synthetic notes and a fake provider on ephemeral loopback ports. See [Contributing](CONTRIBUTING.md).
 

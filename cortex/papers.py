@@ -19,7 +19,7 @@ _ARXIV = re.compile(r"(\d{4}\.\d{4,5})(?:v\d+)?")
 _CONTACT = os.environ.get("CORTEX_CONTACT_EMAIL", "")
 _UA = (
     f"cortex/{__version__} (mailto:{_CONTACT})" if _CONTACT
-    else f"cortex/{__version__} (+https://github.com/RuralNative/cortex)"
+    else f"cortex/{__version__} (+https://github.com/RuralNative/Noema)"
 )
 
 

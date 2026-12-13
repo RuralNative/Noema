@@ -1,6 +1,6 @@
-# Cortex reliability and request context
+# Noema reliability and request context
 
-This source extends the eight 0.2 contracts below. Five principles apply to
+Version 0.3.0 extends the eight 0.2 contracts below. Five principles apply to
 the engine and future changes.
 
 1. Obsidian vaults are the supported foundation. State tested conventions and limits.
@@ -34,16 +34,92 @@ within the matching paths. General manual vector expansion stops at 4,096
 candidates. Manual scores are distances transformed to similarities or
 reciprocal rank scores, never confidence probabilities.
 
+Strict dispatch uses a new read-only transaction for each request. SQLite
+orders authorized body hits by rank and row ID. The reader takes one hit
+per file in that order, then a second per file, continuing up to 64 hits
+with a separate overflow check. It fetches the selected chunk ranges in
+one query. Multiple missing heading ranges on the same path share a
+lookup. Single metadata hits and links can require additional lookups.
+A broad match can still require sorting many IDs or scanning many sections
+of a single file.
+
+On systems with directory-relative opens, search-only directory handles
+and no-follow support, the reader anchors the vault directory for one
+request. It checks the root identity, exclusions, individual path components,
+file type, size and exact content version before using a source. Other
+systems use the existing vault resolver. Neither branch retains source
+text, candidate IDs or a database connection across dispatches. These
+checks do not provide a filesystem snapshot across concurrent edits.
+
+For a batch of related manual searches inside one trusted caller, a Python
+host can wrap its calls in `with cortex.embed.query_cache():`. The default
+outside this scope is still one embedding per query. Inside the scope up
+to 64 distinct vectors are held in memory in insertion order, keyed by
+the verified model identity and a digest of the exact prefixed input.
+Treat these vectors as sensitive. Do not share a scope across users.
+Copied execution contexts inherit the batch until it closes. Independent
+threads start without it. Concurrent misses can both call the provider.
+Closing the scope drops the cache, including for inherited contexts.
+
+A hit still checks the live model digest. A miss checks again after embedding.
+An unknown or changing identity fails closed. Pass the returned vector
+directly to search so the store can compare its identity at ranking time.
+Converting it to an ordinary list loses that additional check. Every search
+still runs against the index and rechecks source versions and access.
+Queries seen only once may cost more owing to the extra identity checks.
+This option never enables model access or changes automatic recall.
+
 Automatic recall matches up to 24 lexical terms from the first 2,048 request
 characters. It considers up to 64 body and 64 metadata matches and verifies
 up to 64 ranked candidates plus a limited first hop of precomputed wikilinks.
 It prefers more matching terms, exact phrasing and explicit ISO dates on
 ties. Dates are hints. Competing decisions may both matter. Duplicate titles
-can lead to abstention. One source gets a turn before a second window from
-another round. Vocabulary changes without shared terms or aliases, repeated
+can lead to abstention. Retrieval gives each source a turn before a second
+window from another round. Vocabulary changes without shared terms or aliases, repeated
 headings, short requests and ambiguous names can yield misses or noise.
 Automatic evidence is vault-only. It excludes oversized sources (default
 2 MiB), stale, absent, ignored and unverified records.
+
+Dispatch gives priority to passages adding distinct request terms,
+matching properties and exact alphanumeric table cells from the leading
+source. Table identifiers may include periods, slashes and hyphens. A
+visible code fence lowers confidence in a table match. A clipped example
+can still be mistaken for data. Long windows keep up to five whole lines
+around the best match. A property hit can supply the nonoverlapping
+prefix when the opening section already appears. Linked and indirect
+matches remain eligible within the same budget. Ranking can still crowd
+out relevant passages, including independent corrections.
+
+For some English ownership and price questions, dispatch checks for
+a corresponding signal in the best subject matches. The trusted host
+can set the client's `selective` option.
+
+- The default (`None`) warns on weak support. For simple requests naming
+  a heading, it can omit a competing subject's field claim when the
+  visible passages do not connect those subjects. For a direct ownership
+  question it can withhold numeric measurement tables and accompanying
+  code samples when there is no holder signal or separate prose.
+- `False` keeps the broader topical results with the same warnings.
+- `True` is experimental. It limits candidates for recognized fields to
+  strong matches with a field signal and can suppress indirect answers,
+  exceptions or parts of compound questions.
+
+These checks cover visible windows. They can miss an indirect reference,
+a qualification outside a clipped table or an identifier that represents a
+person. A price can be expressed without a currency or a numeral. Inspect
+the source when a question remains open. No setting relaxes source
+checks or enables a model.
+
+When a request explicitly asks about both a prior state and its replacement,
+dispatch can pair the leading transition with one otherwise omitted dated
+passage. This requires an active replacement statement with matching reference
+types and distinct uppercase or numeric codes. The earlier reference must
+occur in the request. Both passages must contain the requested scope and
+come from nonoverlapping lines of the same verified file version. Competing
+references, ambiguous matches or insufficient room retain ordinary packing.
+The companion competes only with already selected passages. Retrieval order
+and manual search are unchanged. This narrow English wording check cannot
+establish a chronology, authenticate a source or resolve conflicting records.
 
 The default budget is five complete spans and 1,800 characters of compact
 JSON evidence, with maxima of 20 and 32,000. Control metadata, including a
@@ -56,6 +132,23 @@ partial. Oversized lines are omitted intact. Follow up through `get_note_range`
 with path, start/end line and `expected_version` from the citation or
 continuation. A conflict requires a fresh lookup. A successful response
 cannot prove the absence of other relevant notes or pending edits.
+
+An optional `reason` distinguishes some partial responses. For
+`ambiguous_title`, request a path or narrower scope. For
+`attribute_unverified`, the returned passages lack a strong match for
+the requested field. Inspect any topical evidence before relying on it.
+Treat explicit statements of
+uncertainty, corrections and contradictory claims as evidence in their
+own right. Never infer a settled answer from `matched` or absence from
+`empty`. The host decides whether to clarify or follow a citation.
+
+Read-only SQLite opens allow a busy wait of at most 25 ms, limited by
+the remaining retrieval budget at open. A sustained lock can still yield
+`unavailable` with reason `index_busy`. For `index_unavailable`, check
+the configured index, permissions and compatibility. No raw error, request
+or filesystem path is included in the reason. A timeout or failure never
+causes a second dispatch. These request optimizations use the same
+revision 1 catalog as the initial automatic adapter.
 
 ## Obsidian compatibility
 
@@ -455,7 +548,8 @@ slug precedence resolves `#x-1` to the second "X".
 
 ## API compatibility
 
-All 37 MCP tool names remain. New capabilities gate effects even if a tool
+All 37 MCP tool names from v0.2.0 remain. See the [upgrade checklist](MIGRATION.md)
+for input changes, including the changed move default. New capabilities gate effects even if a tool
 is advertised. Disabled semantic searches are refused before opening or
 migrating an index. HTTP starts independently, requires JSON for JSON mutations,
 and bounds bodies at 8 MiB. A version conflict returns 409. The HTTP note

@@ -2,8 +2,8 @@
 # mcp<2 pin, fork URLs. Original: Gustav-Proxi/cortex, Apache License 2.0.
 [project]
 name = "cortex"
-version = "0.2.0"
-description = "Local semantic layer over an Obsidian vault, exposed via MCP."
+version = "0.3.0"
+description = "Noema provides source-backed Obsidian context for agents through MCP tools and a Python request adapter."
 readme = "README.md"
 requires-python = ">=3.10"
 license = "Apache-2.0"
@@ -20,8 +20,10 @@ dependencies = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/RuralNative/cortex"
-Repository = "https://github.com/RuralNative/cortex"
+Homepage = "https://github.com/RuralNative/Noema"
+Repository = "https://github.com/RuralNative/Noema"
+Issues = "https://github.com/RuralNative/Noema/issues"
+Changelog = "https://github.com/RuralNative/Noema/blob/main/CHANGELOG.md"
 Upstream = "https://github.com/Gustav-Proxi/cortex"
 
 [project.scripts]
