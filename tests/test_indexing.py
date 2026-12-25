@@ -4,6 +4,7 @@ from __future__ import annotations
 import contextlib
 import io
 import os
+import re
 import sqlite3
 import struct
 import unittest
@@ -318,6 +319,174 @@ class ReuseTests(VaultTestCase):
         self.assertEqual(r["failed"], 1)
         self.assertEqual(snapshot("a.md"), good)
         self.assertEqual(index.index_status("a.md")["state"], "failed")
+
+
+def stored_rows():
+    """Everything retrieval can observe, without row ids."""
+    with opendb() as db:
+        db.execute("INSERT INTO chunks_fts(chunks_fts, rank) VALUES('integrity-check', 1)")
+        db.rollback()
+        rows = db.execute(
+            "SELECT c.path,c.chunk_index,c.heading,c.text,c.mtime,c.embed_key,c.start_line,c.end_line,"
+            "v.embedding FROM chunks c LEFT JOIN vec_chunks v ON v.rowid=c.id ORDER BY 1,2").fetchall()
+        vectors = db.execute("SELECT COUNT(*) FROM vec_chunks").fetchone()[0]
+        files = db.execute("SELECT path,version,mtime,size,chunks,model,signature,status,error "
+                           "FROM files ORDER BY path").fetchall()
+        catalog = db.execute("SELECT path,title,properties,headings,links FROM catalog ORDER BY path").fetchall()
+    return rows, vectors, files, catalog
+
+
+def row_ids(path):
+    with opendb() as db:
+        return [r[0] for r in db.execute("SELECT id FROM chunks WHERE path=? ORDER BY chunk_index", (path,))]
+
+
+class RewriteOnlyChangesTests(VaultTestCase):
+    """Repeated work is skipped, and the stored result is what a full rewrite gives."""
+
+    def build(self, **kw):
+        self.ollama.inputs.clear()
+        r, _ = quiet_build(**kw)
+        self.assertTrue(r["complete"], r)
+        return r
+
+    def assert_same_as_new_index(self):
+        incremental, usual = stored_rows(), config.DB_PATH
+        config.DB_PATH = self.tmp / "state" / f"new-{len(list((self.tmp / 'state').glob('new-*')))}.db"
+        try:
+            self.build()
+            self.assertEqual(incremental, stored_rows())
+        finally:
+            config.DB_PATH = usual
+
+    def test_repeated_sections_are_embedded_once(self):
+        self.note("log.md", "## Day\nwatered plants\n## Other\nweeding\n## Day\nwatered plants\n")
+        r = self.build()
+        self.assertEqual((len(self.ollama.inputs), r["chunks_embedded"], r["chunks_reused"]), (2, 2, 1))
+        rows = stored_rows()[0]
+        self.assertEqual([row[6] for row in rows], [2, 4, 6])       # each keeps its own lines
+        self.assertEqual(rows[0][8], rows[2][8])
+        self.assertEqual(rows[0][8], struct.pack(f"{DIM}f", *fake_vector("Day\nwatered plants")))
+        self.assertEqual(self.build(reuse=False)["chunks_embedded"], 3)
+
+    def test_unidentified_model_never_shares_vectors(self):
+        self.ollama.digest = None
+        self.note("log.md", "## Day\nsame\n## Day\nsame\n")
+        quiet_build()
+        self.assertEqual(len(self.ollama.inputs), 2)
+
+    def test_edit_rewrites_only_changed_rows(self):
+        text = "".join(f"## Part {i}\nentry {i}\n" for i in range(30))
+        p = self.note("log.md", text)
+        self.build()
+        before = row_ids("log.md")
+        p.write_text(text.replace("entry 7\n", "entry seven\n"))
+        self.assertEqual(self.build()["chunks_embedded"], 1)
+        after = row_ids("log.md")
+        self.assertEqual([i for i in range(30) if before[i] != after[i]], [7])
+        p.write_text("# Top\nnew first line\n" + p.read_text())     # every line number moves
+        self.build()
+        self.assert_same_as_new_index()
+
+    def test_edit_looks_up_only_its_own_vectors(self):
+        """Scanning every vector for each stored row would make large notes slow."""
+        self.note("log.md", A)
+        self.build()
+        with opendb() as db:
+            def plan(sql):
+                return " | ".join(r[3] for r in db.execute("EXPLAIN QUERY PLAN " + sql))
+
+            def vector_access(sql):
+                return re.search(r"VIRTUAL TABLE INDEX (\S+)", plan(sql))[1]
+
+            seen = []
+            db.set_trace_callback(seen.append)
+            store._unchanged_rows(db, "log.md", [], [], [])
+            db.set_trace_callback(None)
+            lookup = next(sql for sql in seen if "LEFT JOIN vec_chunks" in sql)
+            one = vector_access("SELECT embedding FROM vec_chunks WHERE rowid=1")
+            self.assertNotEqual(one, vector_access("SELECT embedding FROM vec_chunks"))
+            self.assertEqual(vector_access(lookup), one)
+            self.assertIn("idx_chunks_path", plan(lookup))
+
+    def test_full_build_keeps_identical_rows(self):
+        self.note("log.md", A)
+        self.build()
+        before = row_ids("log.md")
+        r = self.build(full=True)
+        self.assertEqual((r["indexed"], r["chunks_embedded"], r["chunks_reused"]), (1, 0, 2))
+        self.assertEqual(row_ids("log.md"), before)
+
+    def test_full_build_keeps_identical_snapshot_without_writing(self):
+        self.note("log.md", A)
+        self.build()
+        before = config.DB_PATH.read_bytes()
+        self.assertEqual(self.build(full=True)["chunks_reused"], 2)
+        self.assertTrue(config.DB_PATH.read_bytes() == before)
+        with opendb() as db:
+            store.record_attempt(db, "log.md", "failed", "prior failure")
+        self.build(full=True)
+        self.assertEqual(record("log.md")["status"], "indexed")
+        self.assertIsNone(record("log.md")["error"])
+
+    def test_damaged_stored_vector_is_replaced_not_kept(self):
+        self.note("log.md", A)
+        self.build()
+        good = stored_rows()
+        with opendb() as db:
+            rid = db.execute("SELECT id FROM chunks WHERE chunk_index=1").fetchone()[0]
+            db.execute("UPDATE vec_chunks SET embedding=? WHERE rowid=?",
+                       (struct.pack(f"{DIM}f", *([float("nan")] * DIM)), rid))
+            db.commit()
+        self.assertEqual(self.build(full=True)["chunks_embedded"], 1)
+        self.assertEqual(stored_rows(), good)
+
+    def test_random_edits_match_a_new_index(self):
+        import random
+        rng = random.Random(819)
+        parts = [f"## Part {i % 6}\nbody {i % 4}\n" for i in range(14)]
+        p = self.note("log.md", "".join(parts))
+        self.note("other.md", "".join(parts[:3]))
+        self.build()
+        for step in range(12):
+            action, at = rng.choice(["add", "drop", "repeat", "swap", "edit"]), rng.randrange(len(parts))
+            if action == "add":
+                parts.insert(at, f"## Part {rng.randrange(6)}\nfresh {step}\n\n")
+            elif action == "drop" and len(parts) > 4:
+                parts.pop(at)
+            elif action == "repeat":
+                parts.insert(rng.randrange(len(parts)), parts[at])
+            elif action == "swap":
+                other = rng.randrange(len(parts))
+                parts[at], parts[other] = parts[other], parts[at]
+            else:
+                parts[at] = parts[at].rstrip("\n") + f" edited {step}\n"
+            p.write_text("".join(parts))
+            self.build()
+            with self.subTest(step=step, action=action):
+                self.assert_same_as_new_index()
+
+    def test_lexical_edit_matches_a_new_index(self):
+        saved = config.CAPABILITIES
+        config.CAPABILITIES = frozenset({"graph"})
+        try:
+            p = self.note("log.md", A)
+            self.build()
+            before = row_ids("log.md")
+            p.write_text(A.replace("bananas", "cherries"))
+            self.build()
+            self.assertEqual(row_ids("log.md")[0], before[0])
+            self.assert_same_as_new_index()
+            self.assertEqual((stored_rows()[1], self.ollama.inputs), (0, []))
+        finally:
+            config.CAPABILITIES = saved
+
+    def test_unchanged_build_leaves_the_database_file_alone(self):
+        self.note("log.md", A)
+        self.build()
+        before = config.DB_PATH.stat().st_mtime_ns, config.DB_PATH.read_bytes()
+        self.assertEqual(self.build()["unchanged"], 1)
+        self.assertEqual((config.DB_PATH.stat().st_mtime_ns, config.DB_PATH.read_bytes()), before)
 
 
 def make_v1_db(note_path, rel):

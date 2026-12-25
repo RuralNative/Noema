@@ -27,7 +27,8 @@ import stat
 import subprocess
 import tempfile
 import threading
-from contextlib import ExitStack, contextmanager
+from bisect import bisect_right
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from functools import lru_cache
@@ -38,7 +39,7 @@ import yaml
 from ruamel.yaml import YAML as _RoundTripYAML
 
 from . import config, extract
-from .markdown import Structure, frontmatter_parts, parse as parse_structure, version_of
+from .markdown import Structure, frontmatter_parts, parse as parse_structure, parse_shared, version_of
 
 try:
     import fcntl
@@ -300,17 +301,29 @@ def _to_trash(full: Path, *, move: bool) -> str:
 def iter_notes(folder: str | None = None, *, include_links=False):
     """Yield vault-relative paths of all non-ignored markdown notes."""
     base = resolve(folder) if folder else config.VAULT_PATH
-    root = config.VAULT_PATH
+    prefix = base.relative_to(config.VAULT_PATH).as_posix()
+    pending = [(str(base), "" if prefix == "." else prefix + "/")]
     notes = []
-    for directory, folders, files in os.walk(base):
-        prefix = Path(directory).relative_to(root).as_posix()
-        prefix = "" if prefix == "." else prefix + "/"
-        folders[:] = [name for name in folders if not _ignored(prefix + name + "/")]
-        for name in files:
-            rel = prefix + name
-            if name.lower().endswith(".md") and not _ignored(rel):
-                p = root / rel
-                if include_links or (not p.is_symlink() and p.is_file()):
+    while pending:
+        directory, prefix = pending.pop()
+        # The directory entries already say what each name is, so no note needs
+        # its own stat call. Unreadable directories are skipped, as os.walk does.
+        try:
+            with os.scandir(directory) as listing:
+                entries = list(listing)
+        except OSError:
+            continue
+        for entry in entries:
+            rel = prefix + entry.name
+            try:
+                is_folder = entry.is_dir()
+            except OSError:
+                is_folder = False
+            if is_folder:
+                if not entry.is_symlink() and not _ignored(rel + "/"):
+                    pending.append((entry.path, rel + "/"))
+            elif entry.name.lower().endswith(".md") and not _ignored(rel):
+                if include_links or entry.is_file(follow_symlinks=False):
                     notes.append(rel)
     yield from sorted(notes)
 
@@ -405,7 +418,7 @@ def _pick_heading(st, rel: str, heading: str, occurrence: int = 0):
 def get_section(rel: str, heading: str, occurrence: int = 0) -> str:
     """Return the body under the given ATX heading (matched case-insensitively),
     up to the next heading of any level. `occurrence` picks among duplicates."""
-    st = parse_structure(read_note(rel))
+    st = parse_shared(read_note(rel))
     h = _pick_heading(st, rel, heading, occurrence)
     return "\n".join(st.lines[h.line:h.body_end_line]).strip()
 
@@ -478,7 +491,7 @@ def outline(path_id: str, max_headings: int = 0, max_depth: int = 0) -> dict:
     `max_depth` keeps levels <= N; `max_headings` caps the list (0 = no cap)."""
     _, data = _read_source(path_id)
     text = data.decode("utf-8", errors="replace")
-    st = parse_structure(text)
+    st = parse_shared(text)
     hs = [h for h in st.headings if not max_depth or h.level <= int(max_depth)]
     total = len(hs)
     if max_headings and int(max_headings) > 0:
@@ -745,31 +758,77 @@ class TextHit:
                 "version": self.version, "source": "file"}
 
 
+def _lacks(data: bytes, needle: bytes, case_sensitive: bool) -> bool:
+    """True when these bytes certainly hold no match for an ASCII literal, so
+    they need no decoding. Non-ASCII text can fold to ASCII, so without case
+    sensitivity it is never ruled out here."""
+    if case_sensitive:
+        return needle not in data
+    return data.isascii() and needle not in data.lower()
+
+
+def _line_matches(pat, text: str, st: Structure):
+    """(line number, column) of the first match on each matching line, for a
+    literal that cannot span lines. Finds matches first, then their lines."""
+    last = 0
+    for match in pat.finditer(text):
+        i = bisect_right(st.offsets, match.start())
+        if i != last:
+            last = i
+            yield i, match.start() - st.offsets[i - 1]
+
+
+def _search_bytes(sources, rel: str) -> bytes | None:
+    data = sources.read(rel)
+    if data is not None:
+        return data
+    # Literal search also covers notes above the indexed reader's limit.
+    # Keep rejecting nonregular files and short reads of smaller notes.
+    full = resolve_readable(rel)
+    return full.read_bytes() if full.stat().st_size > config.MAX_INDEX_FILE_BYTES else None
+
+
 def search_text(query: str, regex: bool = False, case_sensitive: bool = False,
                 folder: str | None = None, k: int = 50) -> list[TextHit]:
     """Literal or regex grep across vault markdown. Returns path:line matches,
     each with its enclosing heading and the version of the bytes it came from."""
+    from .recall import _Sources
+
     flags = 0 if case_sensitive else re.IGNORECASE
     pat = re.compile(query if regex else re.escape(query), flags)
     hits: list[TextHit] = []
-    for rel in iter_notes(folder):
-        try:
-            data = resolve(rel).read_bytes()
-        except OSError:
-            continue
-        text = data.decode("utf-8", errors="replace")
-        if not regex and not pat.search(text):
-            continue
-        st = None
-        for i, line in enumerate(text.splitlines(), 1):
-            if match := pat.search(line):
-                if st is None:              # parse once, only for files that hit
-                    st = parse_structure(text)
+    # A literal holding a line break can never match one line.
+    one_line = bool(query) and not regex and len((query + ".").splitlines()) == 1
+    needle = (query if case_sensitive else query.lower()).encode() if one_line and query.isascii() else None
+    with closing(_Sources()) as sources:
+        for rel in iter_notes(folder):
+            try:
+                data = _search_bytes(sources, rel)
+            except (OSError, VaultError):
+                continue
+            if data is None:
+                continue
+            if needle is not None and _lacks(data, needle, case_sensitive):
+                continue
+            text = data.decode("utf-8", errors="replace")
+            if not regex and not pat.search(text):
+                continue
+            st = v = None
+            if one_line:
+                st = parse_shared(text)
+                found = _line_matches(pat, text, st)
+            else:
+                found = ((i, m.start()) for i, line in enumerate(text.splitlines(), 1)
+                         if (m := pat.search(line)))
+            for i, column in found:
+                if v is None:                   # parse and hash once, only for files that hit
+                    st = st or parse_shared(text)
                     v = version_of(data)
                 h = st.heading_at(i)
+                start = max(0, column - 70)
                 hits.append(TextHit(
-                    path=rel, line=i, text=line[max(0, match.start()-70):max(0, match.start()-70)+200].strip(),
-                    heading=h.breadcrumb if h else "", heading_path=h.path if h else [],
+                    path=rel, line=i, text=st.lines[i - 1][start:start + 200].strip(),
+                    heading=h.breadcrumb if h else "", heading_path=list(h.path) if h else [],
                     heading_line=h.line if h else None,
                     heading_ordinal=h.ordinal if h else None,
                     in_frontmatter=st.in_frontmatter(i), in_code=i in st.code_lines,

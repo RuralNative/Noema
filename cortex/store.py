@@ -252,10 +252,35 @@ def lookup_embeddings(db: sqlite3.Connection, keys: list[str]) -> dict[str, byte
             f"SELECT c.embed_key, v.embedding FROM chunks c JOIN vec_chunks v ON v.rowid = c.id "
             f"WHERE c.embed_key IN ({q})", part):
             if key not in out and blob is not None and len(blob) == expect:
-                vals = struct.unpack(f"{config.EMBED_DIM}f", bytes(blob))
-                if all(math.isfinite(v) for v in vals):   # never reuse a NaN/Inf vector
+                # Never reuse a NaN/Inf vector. One sum decides: float32 values
+                # cannot overflow a double here, and NaN/Inf always survive it.
+                if math.isfinite(sum(struct.unpack(f"{config.EMBED_DIM}f", bytes(blob)))):
                     out[key] = bytes(blob)
     return out
+
+
+def _unchanged_rows(db: sqlite3.Connection, path: str, rows: list[tuple], vectors: list,
+                    keys: list[str | None]) -> tuple[dict[int, int], list[tuple]]:
+    """Stored rows of `path` that already hold a new row's exact key, heading,
+    text and vector bytes. Returns ({new position: row id}, position updates).
+    Comparing the vector itself keeps a damaged one from surviving."""
+    stored: dict[tuple, list] = {}
+    for rid, key, heading, text, blob, *place in db.execute(
+            "SELECT c.id,c.embed_key,c.heading,c.text,v.embedding,c.mtime,c.chunk_index,"
+            "c.start_line,c.end_line FROM chunks c LEFT JOIN vec_chunks v ON v.rowid=c.id "
+            "WHERE c.path=? ORDER BY c.chunk_index DESC", (path,)):
+        stored.setdefault((key, heading, text, blob), []).append((rid, tuple(place)))
+    kept, moved = {}, []
+    if stored:
+        for i, (row, vec, key) in enumerate(zip(rows, vectors, keys)):
+            same = stored.get((key, row[1], row[2], None if vec is None else _serialize(vec)))
+            if same:
+                rid, place = same.pop()
+                kept[i] = rid
+                now = (*row[3:5], *(row[5:] or (None, None)))
+                if now != place:
+                    moved.append((*now, rid))
+    return kept, moved
 
 
 def replace_file(db: sqlite3.Connection, path: str, rows: list[tuple], vectors: list,
@@ -267,24 +292,41 @@ def replace_file(db: sqlite3.Connection, path: str, rows: list[tuple], vectors: 
     can't fail half-way on lock upgrade). Refuses to run inside a caller's open
     transaction rather than committing or absorbing it. `precommit()` runs just
     before COMMIT (the indexer re-checks the source there); if it or anything
-    else raises, everything is rolled back and the previous snapshot stays."""
+    else raises, everything is rolled back and the previous snapshot stays.
+
+    Compare all rows, keeping matching text and vectors in place. An identical
+    rebuild still checks the source but need not write a new timestamp."""
     if db.in_transaction:
         raise TransactionError("replace_file needs a connection with no open transaction")
+    if len(rows) != len(vectors) or len(embed_keys) != len(rows):
+        raise ValueError("rows / vectors / embed_keys length mismatch")
     db.execute("BEGIN IMMEDIATE")
     try:
         old = db.execute("SELECT title,properties,headings,links FROM catalog WHERE rowid="
                          "(SELECT rowid FROM files WHERE path=?)", (path,)).fetchone()
         # A body-only edit leaves titles, headings, properties and links intact.
-        same_catalog = old is not None and old == catalog
-        delete_path(db, path, keep_catalog=same_catalog)
-        upsert_chunks(db, rows, vectors, embed_keys)
-        now = time.time()
-        db.execute(
-            "INSERT OR REPLACE INTO files(rowid,path,version,mtime,size,chunks,model,signature,"
-            "indexed_at,status,error,attempt_at) VALUES ((SELECT rowid FROM files WHERE path=?),"
-            "?,?,?,?,?,?,?,?,?,NULL,?)",
-            (path, path, version, mtime, size, len(rows), model, signature, now, status, now),
-        )
+        same_catalog = old == catalog
+        kept, moved = _unchanged_rows(db, path, rows, vectors, embed_keys)
+        before = db.total_changes
+        delete_path(db, path, keep_catalog=same_catalog, keep=set(kept.values()))
+        db.executemany("UPDATE chunks SET mtime=?,chunk_index=?,start_line=?,end_line=? WHERE id=?", moved)
+        new = [i for i in range(len(rows)) if i not in kept]
+        if new:
+            upsert_chunks(db, [rows[i] for i in new], [vectors[i] for i in new],
+                          [embed_keys[i] for i in new])
+        # Keep indexed_at for an identical snapshot. A prior failed attempt
+        # still needs its status and error cleared, even if all rows match.
+        snapshot = (version, mtime, size, len(rows), model, signature, status)
+        if (not same_catalog or db.total_changes != before or db.execute(
+                "SELECT version,mtime,size,chunks,model,signature,status FROM files "
+                "WHERE path=? AND error IS NULL", (path,)).fetchone() != snapshot):
+            now = time.time()
+            db.execute(
+                "INSERT OR REPLACE INTO files(rowid,path,version,mtime,size,chunks,model,signature,"
+                "status,indexed_at,error,attempt_at) VALUES ((SELECT rowid FROM files WHERE path=?),"
+                "?,?,?,?,?,?,?,?,?,NULL,?)",
+                (path, path, *snapshot, now, now),
+            )
         if catalog is not None and not same_catalog:
             db.execute("INSERT INTO catalog(rowid,path,title,properties,headings,links) "
                        "SELECT rowid,path,?,?,?,? FROM files WHERE path=?", (*catalog, path))
@@ -308,14 +350,17 @@ def forget_file(db: sqlite3.Connection, path: str) -> None:
     db.execute("DELETE FROM files WHERE path = ?", (path,))
 
 
-def delete_path(db: sqlite3.Connection, path: str, *, keep_catalog=False) -> None:
+def delete_path(db: sqlite3.Connection, path: str, *, keep_catalog=False, keep=frozenset()) -> None:
+    """Remove a file's rows and vectors, except the row ids in `keep`."""
     if not keep_catalog:
         db.execute("DELETE FROM catalog WHERE rowid=(SELECT rowid FROM files WHERE path=?)", (path,))
-    ids = [r[0] for r in db.execute("SELECT id FROM chunks WHERE path = ?", (path,))]
+    ids = [r for r in db.execute("SELECT id FROM chunks WHERE path = ?", (path,)) if r[0] not in keep]
     if ids:
-        qmarks = ",".join("?" * len(ids))
-        db.execute(f"DELETE FROM vec_chunks WHERE rowid IN ({qmarks})", ids)
-        db.execute("DELETE FROM chunks WHERE path = ?", (path,))
+        db.executemany("DELETE FROM vec_chunks WHERE rowid = ?", ids)
+        if keep:
+            db.executemany("DELETE FROM chunks WHERE id = ?", ids)
+        else:
+            db.execute("DELETE FROM chunks WHERE path = ?", (path,))
 
 
 def upsert_chunks(db: sqlite3.Connection, rows: list[tuple], vectors: list,

@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.3.1 — Noema
+
+- Embed repeated sections of a note once, rewrite only the index rows an edit
+  changes, and leave the database file alone when nothing changed.
+- Reuse the parsed structure of an unchanged note for outlines, sections and
+  literal search. Check the vault root once per search where supported,
+  then check each file against that directory. New texts and questions
+  still use the same embedding service.
+
 ## 0.3.0 — Noema
 
 Noema retains the `cortex` distribution, import, console scripts and MCP
