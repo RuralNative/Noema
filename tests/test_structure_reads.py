@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import os
+import re
 import unittest
+from unittest.mock import patch
 
 import support  # noqa: F401  (isolates config before cortex imports)
 from support import VaultTestCase
@@ -193,6 +195,104 @@ class SearchTextContextTests(VaultTestCase):
         fm = vault.search_text("demo")[0]
         self.assertTrue(fm.in_frontmatter)
         self.assertEqual(fm.heading, "")
+
+    def test_matches_line_by_line_reference(self):
+        """Faster scanning must return what checking every line returns."""
+        notes = {
+            "a.md": "# One\nKelvin kelvin aaa\r\n\n## Two\x0cform feed kelvin\u2028split KELVIN\n",
+            "b.md": "# \u212aelvin sign\nstra\u00dfe \u017fun \u0130stanbul\n```\nkelvin\n```\nkel\nvin",
+            "c/d.md": "---\nalias: kelvin\n---\nplain\n", "c/empty.md": "", "c/bad.md": None,
+        }
+        for rel, text in notes.items():
+            self.note(rel, text or "")
+        (self.vault / "c/bad.md").write_bytes(b"\xff kelvin \xfe\n")
+
+        def reference(query, regex, case_sensitive, k):
+            pattern = re.compile(query if regex else re.escape(query), 0 if case_sensitive else re.IGNORECASE)
+            found = []
+            for rel in sorted(notes):
+                data = (self.vault / rel).read_bytes()
+                text = data.decode("utf-8", errors="replace")
+                st = markdown.parse(text)
+                for i, line in enumerate(text.splitlines(), 1):
+                    m = pattern.search(line)
+                    if m:
+                        h, at = st.heading_at(i), max(0, m.start() - 70)
+                        found.append((rel, i, line[at:at + 200].strip(), h.path if h else [],
+                                      i in st.code_lines, st.in_frontmatter(i), markdown.version_of(data)))
+            return found[:k]
+
+        for query, regex in (("kelvin", 0), ("KELVIN", 0), ("aa", 0), ("\u212a", 0), ("s", 0), ("\u017f", 0),
+                             ("i", 0), ("\u0130", 0), ("\ufffd", 0), ("kel\nvin", 0), ("n\u2028s", 0), ("", 0),
+                             ("absent", 0), ("k.l", 0), ("^k", 1), ("n$", 1), ("k.l", 1)):
+            for case_sensitive in (False, True):
+                for k in (1, 3, 50):
+                    with self.subTest(query=query, regex=regex, case_sensitive=case_sensitive, k=k):
+                        hits = vault.search_text(query, bool(regex), case_sensitive, k=k)
+                        self.assertEqual([(h.path, h.line, h.text, h.heading_path, h.in_code,
+                                           h.in_frontmatter, h.version) for h in hits],
+                                         reference(query, regex, case_sensitive, k))
+
+    def test_listing_matches_disk_rules(self):
+        for rel in ("b.md", "a/z.md", "a/B.MD", "a.md", "a/n.txt", ".obsidian/x.md", "Templates/t.md"):
+            self.note(rel, "x\n")
+        (self.vault / "folder.md").mkdir()
+        os.symlink(self.vault / "b.md", self.vault / "link.md")
+        os.symlink(self.vault / "a", self.vault / "linked")
+        self.assertEqual(list(vault.iter_notes()), ["a.md", "a/B.MD", "a/z.md", "b.md"])
+        self.assertEqual(list(vault.iter_notes("a")), ["a/B.MD", "a/z.md"])
+        self.assertEqual(list(vault.iter_notes(include_links=True)),
+                         ["a.md", "a/B.MD", "a/z.md", "b.md", "link.md"])
+
+    def test_literal_scan_checks_the_root_once_and_reads_large_notes(self):
+        from pathlib import Path
+        from cortex import config, recall
+
+        for i in range(8):
+            self.note(f"team/{i}.md", "found\n")
+        self.note("large.md", "x" * 80 + " found\n")
+        with patch.object(config, "MAX_INDEX_FILE_BYTES", 32):
+            with patch.object(Path, "resolve", autospec=True, side_effect=Path.resolve) as checks:
+                hits = vault.search_text("found")
+            self.assertEqual(len(hits), 9)
+            if recall._DIRECTORY_READS:
+                self.assertLess(checks.call_count, len(hits))
+            with patch.object(recall, "_DIRECTORY_READS", False):
+                self.assertEqual(vault.search_text("found"), hits)
+        with patch.object(config, "IGNORE_GLOBS", ["team/**"]):
+            self.assertEqual([h.path for h in vault.search_text("found")], ["large.md"])
+
+    def test_literal_scan_rechecks_paths_after_listing(self):
+        self.note("team/doc.md", "found\n")
+        outside = self.tmp / "outside"
+        outside.mkdir()
+        (outside / "doc.md").write_text("found outside\n")
+        listed = list(vault.iter_notes())
+        (self.vault / "team").rename(self.vault / "old")
+        os.symlink(outside, self.vault / "team")
+        with patch.object(vault, "iter_notes", return_value=listed):
+            try:
+                hits = vault.search_text("found")
+            except vault.VaultError:
+                return
+            self.assertEqual(hits, [])
+
+    def test_reused_structure_follows_the_bytes(self):
+        text = DOC.replace("tail", "text no other test parses")
+        p = self.note("doc.md", text)
+        with patch.object(markdown, "parse", wraps=markdown.parse) as parse:
+            first = vault.outline("doc.md")
+            first["headings"][1]["path"].append("changed by caller")
+            vault.search_text("first notes")[0].heading_path.append("changed by caller")
+            self.assertEqual(vault.outline("doc.md")["headings"][1]["path"], ["Alpha", "Notes"])
+            self.assertEqual(vault.search_text("first notes")[0].heading_path, ["Alpha", "Notes"])
+            self.assertEqual(vault.get_section("doc.md", "Notes", 2), "second notes")
+            self.assertEqual(parse.call_count, 1)
+            stat = p.stat()
+            p.write_text(text.replace("# Alpha", "# Gamma"))        # same size and mtime
+            os.utime(p, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+            self.assertEqual(vault.outline("doc.md")["headings"][0]["title"], "Gamma")
+            self.assertEqual(vault.search_text("first notes")[0].heading_path, ["Gamma", "Notes"])
 
     def test_folder_and_k_semantics_preserved(self):
         self.note("doc.md", DOC)

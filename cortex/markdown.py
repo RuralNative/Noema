@@ -29,6 +29,7 @@ import hashlib
 import re
 import unicodedata
 from dataclasses import dataclass, field
+from functools import lru_cache
 
 _ATX = re.compile(r"^ {0,3}(#{1,6})(?:[ \t]+(.*?))?[ \t]*$")
 _CLOSING_HASHES = re.compile(r"(?:^|[ \t]+)#+[ \t]*$")
@@ -74,7 +75,7 @@ class Heading:
     def to_dict(self) -> dict:
         return {
             "ordinal": self.ordinal, "level": self.level, "title": self.title,
-            "path": self.path, "breadcrumb": self.breadcrumb,
+            "path": list(self.path), "breadcrumb": self.breadcrumb,
             "occurrence": self.occurrence, "anchor": self.anchor,
             "start_line": self.line, "body_end_line": self.body_end_line,
             "end_line": self.end_line, "lines": self.end_line - self.line + 1,
@@ -88,6 +89,7 @@ class Structure:
     frontmatter: tuple[int, int] | None          # (start_line, end_line)
     code_lines: set[int] = field(default_factory=set)
     headings: list[Heading] = field(default_factory=list)
+    offsets: list[int] = field(default_factory=list)   # char offset of each line, then end of text
 
     def in_frontmatter(self, line: int) -> bool:
         return bool(self.frontmatter) and self.frontmatter[0] <= line <= self.frontmatter[1]
@@ -139,7 +141,8 @@ def parse(text: str) -> Structure:
     while i < n:
         ln = i + 1
         line = lines[i]
-        m = _FENCE.match(line)
+        # Most lines are neither a fence nor a heading. Skip those patterns.
+        m = _FENCE.match(line) if "```" in line or "~~~" in line else None
         if fence is not None:
             code.add(ln)
             if (m and m.group(1)[0] == fence[0] and len(m.group(1)) >= fence[1]
@@ -148,7 +151,7 @@ def parse(text: str) -> Structure:
         elif m and not (m.group(1)[0] == "`" and "`" in m.group(2)):
             fence = (m.group(1)[0], len(m.group(1)))
             code.add(ln)
-        else:
+        elif "#" in line:
             h = _ATX.match(line)
             if h:
                 title = _CLOSING_HASHES.sub("", h.group(2) or "").strip()
@@ -193,4 +196,20 @@ def parse(text: str) -> Structure:
             line=ln, body_end_line=body_end, end_line=end,
             chars=offsets[end] - offsets[ln-1],
         ))
-    return Structure(lines=lines, frontmatter=fm, code_lines=code, headings=headings)
+    return Structure(lines=lines, frontmatter=fm, code_lines=code, headings=headings, offsets=offsets)
+
+
+_SHARED_CHARS = 256_000
+
+
+@lru_cache(maxsize=16)
+def _shared(text: str) -> Structure:
+    return parse(text)
+
+
+def parse_shared(text: str) -> Structure:
+    """`parse` for readers that see the same note repeatedly. The key is the
+    complete text, so a changed note can never match an earlier structure.
+    Callers must have just read `text` through the usual access checks and must
+    not modify the result. Few notes are held, and very long ones never are."""
+    return _shared(text) if len(text) <= _SHARED_CHARS else parse(text)

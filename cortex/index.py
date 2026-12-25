@@ -227,7 +227,13 @@ def index_file_report(db, path: Path, *, force: bool = False, reuse: bool = True
         # Unknown model digest: no key is stored and nothing is reused, now or later.
         keys = [embed.document_key(identity, sig, i) if verifiable and identity != "lexical" else None for i in inputs]
         cached = store.lookup_embeddings(db, keys) if (reuse and verifiable and keys) else {}
-        todo = [i for i, k in enumerate(keys) if identity != "lexical" and (k is None or k not in cached)]
+        todo, first = [], {}                 # first: key -> the position that embeds it
+        for i, k in enumerate(keys):
+            if identity == "lexical" or (k is not None and k in cached):
+                continue
+            if reuse and k is not None and first.setdefault(k, i) != i:
+                continue                     # same exact key earlier in this file
+            todo.append(i)
         fresh = embed.embed_documents([inputs[i] for i in todo]) if todo else []
         if len(fresh) != len(todo):
             raise embed.EmbedError(f"provider returned {len(fresh)} vectors for {len(todo)} chunks",
@@ -235,6 +241,9 @@ def index_file_report(db, path: Path, *, force: bool = False, reuse: bool = True
         vectors: list = [cached.get(k) if k else None for k in keys]
         for i, vec in zip(todo, fresh):
             vectors[i] = vec
+        for i, k in enumerate(keys):
+            if vectors[i] is None and k in first:
+                vectors[i] = vectors[first[k]]
     except (KeyboardInterrupt, SystemExit):
         raise                                # nothing written; last snapshot intact
     except Exception as e:                   # one bad file never kills the run
@@ -322,9 +331,11 @@ def _build(db, full: bool, reuse: bool, quiet: bool, *, background=False) -> dic
     report["complete"] = complete and not (report[FAILED] or report[CHANGED] or report[MISSING])
     if (not background and report["complete"] and identity != "lexical"
             and report["model_identity_verified"]):
-        db.execute("INSERT OR REPLACE INTO meta VALUES('watch_signature',?)",
-                   (file_signature(Path("note.md"), identity),))
-        db.commit()
+        # Rewriting the same value would make closing the database sync the disk.
+        signature = file_signature(Path("note.md"), identity)
+        if db.execute("SELECT value FROM meta WHERE key='watch_signature'").fetchone() != (signature,):
+            db.execute("INSERT OR REPLACE INTO meta VALUES('watch_signature',?)", (signature,))
+            db.commit()
     report["finished_at"] = time.time()
     report["index"] = store.stats(db)
     if not quiet:

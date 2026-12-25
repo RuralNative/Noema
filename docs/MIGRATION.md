@@ -1,4 +1,4 @@
-# Moving from Cortex to Noema 0.3.0
+# Moving from Cortex to Noema 0.3.1
 
 Start in a separate Python environment with a disposable vault and a new,
 private index. No note conversion is required for ordinary Markdown. Keep
@@ -20,7 +20,7 @@ identify the fork. The v0.2.0 tag even reports `0.1.0` in
   Module equivalents are `python -m cortex.index`,
   `python -m cortex.server` and `python -m cortex.watch`. Run `cortex-index --version` and
   `cortex-index profile` before opening a database. Expect
-  `RuralNative/Noema` and `0.3.0`.
+  `RuralNative/Noema` and `0.3.1`.
 - Use Python 3.10+ with SQLite FTS5 and loadable extensions, including
   for lexical builds. [Package metadata](../pyproject.toml) requires
   `sqlite-vec>=0.1.6`, `mcp>=1.2.0,<2`, `watchdog>=4.0.0`,

@@ -1,6 +1,6 @@
 # Noema reliability and request context
 
-Version 0.3.0 extends the eight 0.2 contracts below. Five principles apply to
+Version 0.3.1 extends the eight 0.2 contracts below. Five principles apply to
 the engine and future changes.
 
 1. Obsidian vaults are the supported foundation. State tested conventions and limits.
@@ -274,6 +274,15 @@ Unicode matching, section spans and depth/count bounds.
 `heading` (breadcrumb), `heading_path, heading_line, heading_ordinal,
 in_frontmatter, in_code, version` and `source: "file"`.
 
+Outlines, sections and literal search keep the parsed structure of up to 16
+recently read notes (256,000 characters each at most) in process memory. Every
+call still checks access and reads the current file. A structure is reused only
+when the complete text is identical, so an edit is always parsed again.
+On systems with directory-relative reads, literal and regex searches use
+the same per-request directory handle and symlink checks as strict recall.
+Notes above the indexing size limit remain searchable through the regular
+vault resolver.
+
 Semantic tools verify source versions before returning indexed matches.
 They omit changed, deleted, foreign and revoked sources. Markdown results
 include the complete source lines covering the hit. External extracted
@@ -357,8 +366,14 @@ Per file (`index.index_file_report`):
 3. `store.replace_file` refuses to run inside an already-open transaction
    (`TransactionError`): it never commits or absorbs a caller's pending work.
    It then opens one explicit `BEGIN IMMEDIATE` transaction (the write lock is
-   taken up front), deletes the old rows, inserts the new rows and upserts the
-   `files` record. Just before COMMIT it re-stats and re-hashes the source. If
+   taken up front), deletes rows that no longer match, inserts new ones and
+   updates the `files` record when the snapshot or status changes. A full
+   rebuild that finds an identical snapshot keeps its previous `indexed_at`
+   and `attempt_at`. A stored row stays in place only if its key,
+   heading, text and vector bytes all equal the new row's; its line numbers,
+   order and mtime are updated. The committed content equals a full rewrite.
+   Row ids, and so the order of equally ranked results, can differ from a new
+   index after an edit. Just before COMMIT it re-stats and re-hashes the source. If
    the source changed, it rolls back and reports `changed_during_run`. Any
    exception rolls back.
 4. Failed and changed attempts are recorded on the `files` row (`status`,
@@ -412,6 +427,10 @@ stored (so later runs can't reuse those vectors either), and no snapshot counts
 as current, so every build re-embeds. Vectors from schema-v1 rows have no key
 and are never reused. `build --no-reuse` forces fresh embeddings.
 
+Chunks in one file with the same key are embedded once and share the vector.
+Build reports count the repeats as reused. `--no-reuse` and an unknown digest
+turn this off. It only helps notes that repeat a heading and its text exactly.
+
 **Batching.** Ollama's `/api/embed` accepts a list of inputs; the legacy
 `/api/embeddings` takes one. Batching is **opt-in**
 (`CORTEX_EMBED_BATCH=1`, `CORTEX_EMBED_BATCH_SIZE`, default 16):
@@ -450,6 +469,11 @@ bounded batch size and no concurrency.
 nested lists are refused with `EmbedError(code=bad_value)` **before** the store
 is touched, so the file keeps its previous snapshot. Stored vectors containing
 non-finite values are never reused.
+
+Acceptance (`RewriteOnlyChangesTests`): repeated sections are embedded once, an
+edit replaces only its own rows, a damaged stored vector is never kept, random
+edits leave the same rows, vectors, keywords and catalog as a new index, and an
+unchanged build does not modify the database file.
 
 Acceptance (`ReuseTests`): only changed chunks are sent to the provider; reused
 blobs are identical to fresh ones; a heading rename, a model digest change, a
