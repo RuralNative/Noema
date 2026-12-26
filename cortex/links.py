@@ -47,8 +47,8 @@ import re
 from pathlib import Path
 from urllib.parse import unquote
 
-from . import config, vault
-from .markdown import Heading, Structure, fold, parse, slugify
+from . import config, memory, vault
+from .markdown import Heading, Structure, fold, parse_shared, slugify
 
 _WIKI = re.compile(r"(!?)\[\[([^\[\]\n]+?)\]\]")
 _MDLINK = re.compile(
@@ -80,7 +80,7 @@ class _Index:
         self.by_stem: dict[str, list[str]] = {}
         self.by_name: dict[str, list[str]] = {}
         self.escaping: set[str] = set()
-        for p in sorted(self.root.rglob("*")):
+        for p in sorted(memory.collect(self.root.rglob("*"), "links", 4096)):
             try:
                 rel = str(p.relative_to(self.root))
             except ValueError:
@@ -95,7 +95,6 @@ class _Index:
             self.by_name.setdefault(p.name.lower(), []).append(rel)
             if p.suffix.lower() == ".md":
                 self.by_stem.setdefault(p.stem.lower(), []).append(rel)
-        self._structs: dict[str, Structure] = {}
 
     def inside(self, p: Path) -> bool:
         """Does `p`'s real (symlink-resolved) location stay inside the vault?"""
@@ -122,9 +121,7 @@ class _Index:
         return hits
 
     def structure(self, rel: str) -> Structure:
-        if rel not in self._structs:
-            self._structs[rel] = parse(vault.resolve(rel).read_text(encoding="utf-8"))
-        return self._structs[rel]
+        return parse_shared(memory.read_text(vault.resolve(rel), errors="strict"))
 
 
 def _inside(rel: str) -> bool:
@@ -268,6 +265,7 @@ def _links_in(st: Structure):
                    [unquote(frag)] if frag else [])
 
 
+@memory.bounded
 def check_links(path: str | None = None, folder: str | None = None, limit: int = 200) -> dict:
     """Validate links in one note, a folder, or the whole vault. Dry run only."""
     ix = _Index()
@@ -279,6 +277,7 @@ def check_links(path: str | None = None, folder: str | None = None, limit: int =
     else:
         sources = list(vault.iter_notes(folder, include_links=True))
     issues: list[dict] = []
+    used = 0
     skipped: list[dict] = []
     by_kind: dict[str, int] = {}
     n_links = n_external = n_checked = 0
@@ -312,6 +311,8 @@ def check_links(path: str | None = None, folder: str | None = None, limit: int =
                     issue_kind, candidates = _check_anchor(ix, hits[0], anchors, kind == "markdown"), hits
             if issue_kind:
                 by_kind[issue_kind] = by_kind.get(issue_kind, 0) + 1
+                used += 2048 + 8*(len(target)+len(anchor_txt or "")+len(src))
+                memory.check("link_issues", used, config.MEMORY_BYTES // 8)
                 issues.append({
                     "source": src, "line": line, "column": col, "link_type": kind,
                     "link": raw[:200], "target": target, "anchor": anchor_txt,

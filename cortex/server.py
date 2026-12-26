@@ -22,12 +22,24 @@ import argparse
 import json
 import re
 from contextlib import contextmanager
+from functools import wraps
 
 from mcp.server.fastmcp import FastMCP
 
-from . import config, embed, graphintel, index, links, papers, research, store, vault
+from . import config, embed, graphintel, index, links, memory, papers, research, store, vault
 
 mcp = FastMCP("cortex")
+
+
+def _tool(fn):
+    @wraps(fn)
+    def invoke(*args, **kwargs):
+        try:
+            with memory.operation():
+                return fn(*args, **kwargs)
+        except memory.ResourceLimit as exc:
+            return _json(exc.to_dict())
+    return mcp.tool()(invoke)
 
 
 # --- formatting helpers ------------------------------------------------------
@@ -85,7 +97,7 @@ def _db():
 # Search & recall
 # ============================================================================
 
-@mcp.tool()
+@_tool
 def semantic_search(query: str, k: int = 8) -> str:
     """Meaning-based search across the entire vault (embeddings, not keywords).
 
@@ -98,7 +110,7 @@ def semantic_search(query: str, k: int = 8) -> str:
         return _fmt_hits(store.search(db, embed.embed_query(query), k))
 
 
-@mcp.tool()
+@_tool
 def related_notes(path: str, k: int = 8) -> str:
     """Notes semantically related to a given note (vault-relative path).
 
@@ -115,7 +127,7 @@ def related_notes(path: str, k: int = 8) -> str:
     return _fmt_hits(hits[:k])
 
 
-@mcp.tool()
+@_tool
 def search_text(query: str, regex: bool = False, case_sensitive: bool = False,
                 folder: str = "", k: int = 50) -> str:
     """Literal or regex grep across vault markdown (exact strings, not meaning).
@@ -133,7 +145,7 @@ def search_text(query: str, regex: bool = False, case_sensitive: bool = False,
     return _json([h.to_dict() for h in hits])
 
 
-@mcp.tool()
+@_tool
 def search_property(field: str, value: str = "") -> str:
     """Find notes by a YAML frontmatter property (e.g. type=project-context,
     status=active, domain=nlp). This vault organises by properties, not #tags —
@@ -143,13 +155,13 @@ def search_property(field: str, value: str = "") -> str:
     return _json(vault.search_frontmatter(field, value or None))
 
 
-@mcp.tool()
+@_tool
 def backlinks(path: str) -> str:
     """Notes that link TO this note via [[wikilinks]] (incoming edges)."""
     return _safe(vault.backlinks, path)
 
 
-@mcp.tool()
+@_tool
 def outgoing_links(path: str) -> str:
     """[[wikilink]] targets this note points to (outgoing edges)."""
     return _safe(vault.outgoing_links, path)
@@ -159,7 +171,7 @@ def outgoing_links(path: str) -> str:
 # Read
 # ============================================================================
 
-@mcp.tool()
+@_tool
 def get_note(path: str) -> str:
     """Full text of a note. Accepts a vault-relative path, or the absolute path
     of an indexed external file (from CORTEX_EXTRA_ROOTS) as returned by search —
@@ -170,7 +182,7 @@ def get_note(path: str) -> str:
         return f"Error: {e}"
 
 
-@mcp.tool()
+@_tool
 def get_note_range(path: str, start_line: int = 1, end_line: int = 0, max_chars: int = 0,
                    expected_version: str = "") -> str:
     """Bounded read: whole lines start_line..end_line (1-based, inclusive; 0 = to
@@ -184,7 +196,7 @@ def get_note_range(path: str, start_line: int = 1, end_line: int = 0, max_chars:
     return _safe(vault.read_range, path, start_line, end_line, max_chars, expected_version)
 
 
-@mcp.tool()
+@_tool
 def get_outline(path: str, max_headings: int = 0, max_depth: int = 0) -> str:
     """Heading outline of a note: level, title, breadcrumb path, ordinal,
     occurrence (for duplicates), anchor slug, start/body_end/end line and section
@@ -193,7 +205,7 @@ def get_outline(path: str, max_headings: int = 0, max_depth: int = 0) -> str:
     return _safe(vault.outline, path, max_headings, max_depth)
 
 
-@mcp.tool()
+@_tool
 def get_section(path: str, heading: str, occurrence: int = 0) -> str:
     """Just the body under a given heading in a note (case-insensitive match).
     `heading` may be a title or an 'A > B' breadcrumb; `occurrence` picks the
@@ -204,33 +216,35 @@ def get_section(path: str, heading: str, occurrence: int = 0) -> str:
         return f"Error: {e}"
 
 
-@mcp.tool()
+@_tool
 def get_metadata(path: str) -> str:
     """Frontmatter + structure for a note: properties, headings, outgoing links,
     word/byte counts, last-modified. No body — cheap to call before reading."""
     return _safe(vault.metadata, path)
 
 
-@mcp.tool()
+@_tool
 def list_notes(folder: str = "", limit: int = 0) -> str:
     """List vault-relative note paths, optionally under `folder`, capped at
     `limit` (0 = all). Ignores .obsidian, .trash and other configured globs."""
     return _json(vault.list_notes(folder or None, limit or None))
 
 
-@mcp.tool()
+@_tool
 def list_folders() -> str:
     """List every folder in the vault (the structural skeleton)."""
     return _json(vault.list_folders())
 
 
-@mcp.tool()
+@_tool
 def vault_stats() -> str:
     """Counts: notes, folders, total bytes, vault path — plus index stats."""
     s = vault.vault_stats()
     try:
         with _db() as db:
             s["index"] = store.stats(db)
+    except (memory.ResourceLimit, MemoryError):
+        raise
     except Exception as e:  # index optional / Ollama down
         s["index"] = f"unavailable: {e}"
     return _json(s)
@@ -247,7 +261,7 @@ def vault_stats() -> str:
 # current_version is returned. Cortex serialises its own writers per note; it
 # cannot lock other editors (e.g. Obsidian) that write the file directly.
 
-@mcp.tool()
+@_tool
 def write_note(path: str, content: str, overwrite: bool = True,
                expected_version: str = "") -> str:
     """Create or overwrite a note with `content`. Makes parent folders. Set
@@ -256,14 +270,14 @@ def write_note(path: str, content: str, overwrite: bool = True,
     return _safe(vault.write_note, path, content, overwrite, expected_version)
 
 
-@mcp.tool()
+@_tool
 def append_note(path: str, content: str, expected_version: str = "") -> str:
     """Append `content` to a note (creating it if absent), with a clean newline.
     Optional expected_version refuses stale writes."""
     return _safe(vault.append_note, path, content, expected_version)
 
 
-@mcp.tool()
+@_tool
 def patch_note(path: str, heading: str, content: str, mode: str = "append",
                expected_version: str = "", occurrence: int = 0) -> str:
     """Insert `content` under an ATX `heading`. mode: append | prepend | replace.
@@ -272,7 +286,7 @@ def patch_note(path: str, heading: str, content: str, mode: str = "append",
     return _safe(vault.patch_section, path, heading, content, mode, expected_version, occurrence)
 
 
-@mcp.tool()
+@_tool
 def set_property(path: str, key: str, value: str, expected_version: str = "") -> str:
     """Set one frontmatter property (creating the YAML block if needed). Values
     are lightly typed: true/false→bool, integers→int, "a, b"→list, else string.
@@ -280,13 +294,13 @@ def set_property(path: str, key: str, value: str, expected_version: str = "") ->
     return _safe(vault.set_frontmatter, path, key, _coerce(value), expected_version)
 
 
-@mcp.tool()
+@_tool
 def delete_note(path: str, expected_version: str = "") -> str:
     """Delete a note from the vault (and the watcher prunes it from the index)."""
     return _safe(vault.delete_note, path, expected_version)
 
 
-@mcp.tool()
+@_tool
 def move_note(src: str, dst: str, update_links: bool = False, expected_version: str = "") -> str:
     """Move one note without replacing the destination. Link rewriting is disabled."""
     return _safe(vault.move_note, src, dst, update_links, expected_version)
@@ -296,7 +310,7 @@ def move_note(src: str, dst: str, update_links: bool = False, expected_version: 
 # Templates & daily notes
 # ============================================================================
 
-@mcp.tool()
+@_tool
 def create_from_template(template: str, target: str, variables: str = "",
                          overwrite: bool = False, expected_version: str = "") -> str:
     """Create `target` from a template note, substituting {{placeholders}}.
@@ -310,7 +324,7 @@ def create_from_template(template: str, target: str, variables: str = "",
     return _safe(vault.create_from_template, template, target, vars_dict, overwrite, expected_version)
 
 
-@mcp.tool()
+@_tool
 def daily_note(date: str = "", template: str = "", create: bool = True) -> str:
     """Path to a daily note (default today; `date` as YYYY-MM-DD), creating it if
     missing — optionally from a `template`. Honors CORTEX_DAILY_FOLDER/FORMAT."""
@@ -321,7 +335,7 @@ def daily_note(date: str = "", template: str = "", create: bool = True) -> str:
 # Sharper search & research
 # ============================================================================
 
-@mcp.tool()
+@_tool
 def search_filtered(query: str, field: str, value: str = "", k: int = 8) -> str:
     """Semantic search constrained to notes whose frontmatter matches a property —
     e.g. field='status' value='active', or field='type' value='literature'. Pairs
@@ -335,7 +349,7 @@ def search_filtered(query: str, field: str, value: str = "", k: int = 8) -> str:
     return _fmt_hits(hits[:k])
 
 
-@mcp.tool()
+@_tool
 def hybrid_search(query: str, k: int = 8) -> str:
     """Hybrid keyword + semantic search (BM25 ⊕ vector, rank-fused). Beats pure
     semantic when exact terms matter — a method name, an acronym, a file name."""
@@ -344,21 +358,21 @@ def hybrid_search(query: str, k: int = 8) -> str:
         return _fmt_hits(store.search_hybrid(db, query, embed.embed_query(query), k))
 
 
-@mcp.tool()
+@_tool
 def lookup_paper(identifier: str) -> str:
     """Resolve a DOI or arXiv id/URL to paper metadata + an APA citation + BibTeX
     (via CrossRef / arXiv). For building literature notes."""
     return _json(papers.lookup(identifier))
 
 
-@mcp.tool()
+@_tool
 def deadlines(days_ahead: int = 21) -> str:
     """Upcoming dated gates/deadlines parsed from STATE.md within the window,
     soonest first — surfaces what's due without re-reading the whole file."""
     return _json(research.upcoming_deadlines(days_ahead))
 
 
-@mcp.tool()
+@_tool
 def suggest_links(path: str, k: int = 8) -> str:
     """Notes semantically near this one that it does NOT already [[link]] to —
     candidate wikilinks to add, to keep the graph connected."""
@@ -369,45 +383,47 @@ def suggest_links(path: str, k: int = 8) -> str:
 # Graph intelligence  (analytics over the wiki-link + semantic graph)
 # ============================================================================
 
-@mcp.tool()
+@_tool
 def graph_overview() -> str:
     """A one-shot map of the vault's shape: size, top hubs, communities, orphans,
     and link counts. Request graph_bridges separately for semantic inference. Start here to understand structure."""
     return _safe(graphintel.overview)
 
 
-@mcp.tool()
+@_tool
 def graph_path(a: str, b: str) -> str:
     """Shortest [[wikilink]] path between two notes (by name or vault path) — how an
     idea connects to another, and through which notes."""
     return _safe(graphintel.shortest_path, a, b)
 
 
-@mcp.tool()
+@_tool
 def graph_hubs(k: int = 15) -> str:
     """The most-connected notes ('god nodes') — the vault's gravitational centres."""
     return _safe(graphintel.hubs, k)
 
 
-@mcp.tool()
+@_tool
 def graph_communities() -> str:
     """Cluster the vault into communities of densely-linked notes (topical groups),
     each named by its central hub."""
     return _safe(graphintel.communities)
 
 
-@mcp.tool()
+@_tool
 def graph_bridges(k: int = 20, min_score: float = 0.0) -> str:
     """Surprising connections: notes that read as related (embedding similarity) but
     are NOT [[wikilinked]], prioritising cross-cluster pairs — candidate links to add."""
     return _safe(graphintel.bridges, k, min_score)
 
 
-@mcp.tool()
+@_tool
 def graph_export(fmt: str = "mermaid") -> str:
     """Export the vault's link graph as `mermaid` | `cypher` | `graphml` | `json`."""
     try:
         return graphintel.export(fmt)
+    except (memory.ResourceLimit, MemoryError):
+        raise
     except Exception as e:  # noqa: BLE001
         return f"Error: {e}"
 
@@ -416,7 +432,7 @@ def graph_export(fmt: str = "mermaid") -> str:
 # Index & system
 # ============================================================================
 
-@mcp.tool()
+@_tool
 def reindex() -> str:
     """Refresh the index incrementally. Semantic mode can call a provider.
     Returns index stats plus this run's per-state counts (indexed / unchanged /
@@ -429,7 +445,7 @@ def reindex() -> str:
     return _json(out)
 
 
-@mcp.tool()
+@_tool
 def index_status(path: str = "", limit: int = 50) -> str:
     """Source/index freshness: files on disk vs committed snapshots, per-state
     counts (fresh, dirty, not_indexed, failed, changed_during_run, orphaned,
@@ -439,7 +455,7 @@ def index_status(path: str = "", limit: int = 50) -> str:
     return _safe(index.index_status, path, limit)
 
 
-@mcp.tool()
+@_tool
 def check_links(path: str = "", folder: str = "", limit: int = 200) -> str:
     """Dry-run link check for one note, a folder, or the whole vault: wikilinks,
     embeds and relative markdown links, including #heading / #A#B / #^block
@@ -448,7 +464,7 @@ def check_links(path: str = "", folder: str = "", limit: int = 200) -> str:
     return _safe(links.check_links, path or None, folder or None, limit)
 
 
-@mcp.tool()
+@_tool
 def run_command(command: str, cwd: str = "") -> str:
     """Run a shell command in the vault (or `cwd` subfolder). DISABLED unless the
     server was started with CORTEX_ALLOW_EXEC=1 — a deliberate gate so an agent

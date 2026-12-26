@@ -34,7 +34,7 @@ from contextvars import ContextVar
 from threading import Lock
 from typing import Iterable
 
-from . import config
+from . import config, memory
 
 DOC_PREFIX = "search_document: "
 QUERY_PREFIX = "search_query: "
@@ -75,7 +75,12 @@ def _request(path: str, payload: dict | None = None, timeout: float = 120) -> di
     try:
         send = urllib.request.urlopen if "network" in config.CAPABILITIES else _local_provider.open
         with send(req, timeout=timeout) as resp:
-            return json.loads(resp.read().decode("utf-8"))
+            limit = min(16_000_000, config.MEMORY_BYTES // 128)
+            raw = resp.read(limit + 1)
+            memory.check("provider_response", len(raw), limit)
+            if len(raw) > 65536:
+                memory.admit("provider_response", len(raw) * 32)
+            return json.loads(raw.decode("utf-8"))
     except urllib.error.HTTPError as e:
         e.close()
         raise EmbedError(f"Ollama request to {url} failed: HTTP {e.code}",
@@ -132,12 +137,22 @@ def _embed_batch(texts: list[str]) -> list[list[float]]:
 
 
 def embed_documents(texts: Iterable[str]) -> list[list[float]]:
-    items = [f"{DOC_PREFIX}{t}" for t in texts]
+    items = []
+    size = 0
+    for text in texts:
+        size += 512 + len(text)*16 + config.EMBED_DIM*48
+        memory.check("embedding_inputs", size, config.MEMORY_BYTES // 8)
+        items.append(DOC_PREFIX + text)
+    if size > 65536:
+        memory.admit("embedding_inputs", size)
     if not config.EMBED_BATCH:
         return [_embed_one(t) for t in items]
     out: list[list[float]] = []
-    for i in range(0, len(items), config.EMBED_BATCH_SIZE):
-        out.extend(_embed_batch(items[i:i + config.EMBED_BATCH_SIZE]))
+    i = 0
+    while i < len(items):
+        width = memory.batch_size()
+        out.extend(_embed_batch(items[i:i + width]))
+        i += width
     return out
 
 
@@ -147,7 +162,7 @@ _queries = ContextVar("query_vectors", default=None)
 class _Batch:
     def __init__(self):
         self.lock = Lock()
-        self.vectors = {}
+        self.active = True
 
 
 @contextmanager
@@ -160,40 +175,41 @@ def query_cache():
     finally:
         # Copied contexts can outlive their parent. Invalidate their view too.
         with batch.lock:
-            batch.vectors = None
+            batch.active = False
+            memory.clear_caches(batch)
         _queries.reset(token)
 
 
 class _QueryVector(list):
-    def __init__(self, values, identity):
+    def __init__(self, values, identity, text):
         super().__init__(values)
         self.identity = identity
+        self.text = text
 
 
 def embed_query(text: str) -> list[float]:
     config.require("semantic")
+    memory.check("query", len(text)*16, config.MEMORY_BYTES // 16)
     prompt = QUERY_PREFIX + text
     batch = _queries.get()
-    if batch is None or batch.vectors is None:
-        return _embed_one(prompt)
+    if batch is None or not batch.active:
+        return _QueryVector(_embed_one(prompt), None, text)
     # A hit still requires a live provider check, including network policy.
     identity = model_identity(refresh=True)
     if not is_verifiable(identity):
         raise EmbedError("cannot verify query model", code="unknown_identity")
     key = identity, hashlib.sha256(prompt.encode()).digest()
     with batch.lock:
-        values = batch.vectors.get(key) if batch.vectors is not None else None
+        values = memory.lookup(batch, key) if batch.active else None
     if values is None:
         values = tuple(_embed_one(prompt))
         if model_identity(refresh=True) != identity:
             raise EmbedError("query model changed", code="model_changed")
         with batch.lock:
-            cache = batch.vectors
-            if cache is not None:
-                if len(cache) >= 64 and key not in cache:
-                    cache.pop(next(iter(cache)))
-                cache[key] = values
-    return _QueryVector(values, identity)
+            if batch.active:
+                charge = 1024 + 4*len(identity) + 40*len(values)
+                memory.cached(batch, key, charge, lambda: values, count=64)
+    return _QueryVector(values, identity, text)
 
 
 # --- model identity + exact reuse key ----------------------------------------
@@ -229,6 +245,9 @@ def model_identity(refresh: bool = False) -> str:
         observed = (f"provider=ollama|host={config.OLLAMA_HOST}"
                     f"|model={config.EMBED_MODEL}@{_model_digest()}"
                     f"|dim={config.EMBED_DIM}|endpoint={endpoint}")
+        if len(_IDENTITY) >= 8:
+            _IDENTITY.clear()
+        memory.check("model_identity", len(observed)*4, 16384)
         _IDENTITY[k] = observed
         return observed
     return _IDENTITY[k]

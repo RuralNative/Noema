@@ -14,7 +14,7 @@ from collections import defaultdict, deque
 from pathlib import Path
 
 from contextlib import closing
-from . import config, embed, store, vault
+from . import config, embed, memory, store, vault
 
 
 # --- graph plumbing ----------------------------------------------------------
@@ -175,6 +175,7 @@ def _semantic_pairs(per_note: int, min_score: float):
                 a, b = (rel, h.path) if rel < h.path else (h.path, rel)
                 if (a, b) in seen:
                     continue
+                memory.check("graph_edges", (len(seen)+1)*4096, config.MEMORY_BYTES // 8)
                 seen.add((a, b))
                 pairs.append((a, b, round(h.score, 4)))
         return pairs
@@ -233,7 +234,8 @@ def _external_paths() -> list[str]:
     in the store keyed by absolute path, never as vault-relative notes."""
     with closing(store.connect()) as db:
         rows = db.execute("SELECT path,version FROM files WHERE path LIKE '/%' AND signature IS NOT NULL")
-        return sorted(p for p, version in rows if store.current_bytes(p, version) is not None)
+        return sorted(memory.collect((p for p, version in rows if store.current_bytes(p, version) is not None),
+                                     "graph_nodes", 4096))
 
 
 def _doc_text(db, path):
@@ -270,6 +272,7 @@ def external_graph(k: int = 4, min_score: float = 0.0) -> dict:
                 a, b = (p, h.path) if p < h.path else (h.path, p)
                 if (a, b) in seen:
                     continue
+                memory.check("graph_edges", (len(seen)+1)*4096, config.MEMORY_BYTES // 8)
                 seen.add((a, b))
                 edges.append({"source": p, "target": h.path, "score": round(h.score, 4)})
         return {"nodes": nodes, "edges": edges}

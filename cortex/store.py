@@ -17,6 +17,7 @@ unsupported. Use a separate database to change vault, index mode or width.
 """
 from __future__ import annotations
 
+import json
 import math
 import re
 import sqlite3
@@ -27,7 +28,7 @@ from dataclasses import dataclass
 import sqlite_vec
 
 from pathlib import Path
-from . import config, embed, vault
+from . import config, embed, memory, vault
 from .markdown import version_of
 
 SCHEMA_VERSION = 2
@@ -65,6 +66,7 @@ def validate(db: sqlite3.Connection, *, lexical=False) -> None:
 
 
 def connect() -> sqlite3.Connection:
+    memory.admit("database", 8*1024*1024 + 4096*config.EMBED_DIM)
     config.ensure_dirs()
     db = sqlite3.connect(str(config.DB_PATH), timeout=30)
     try:
@@ -81,6 +83,10 @@ def connect() -> sqlite3.Connection:
                     raise
                 time.sleep(0.02 * (attempt + 1))
         db.execute("PRAGMA synchronous=NORMAL")
+        # A default vec0 block holds 1024 x 768 float32s (3 MiB). SQLite's
+        # usual 2 MiB cache can reread the entire block on every row lookup.
+        db.execute("PRAGMA cache_size=-6144")
+        db.execute("PRAGMA mmap_size=0")
         if not _ready(db):
             db.execute("BEGIN IMMEDIATE")
             if not _ready(db):
@@ -219,11 +225,13 @@ def file_record(db: sqlite3.Connection, path: str) -> dict | None:
 
 def all_file_records(db: sqlite3.Connection) -> dict[str, dict]:
     return {r[0]: dict(zip(_FILE_COLS, r))
-            for r in db.execute(f"SELECT {', '.join(_FILE_COLS)} FROM files")}
+            for r in memory.counted(db.execute(f"SELECT {', '.join(_FILE_COLS)} FROM files"),
+                                    "file_records", 8192)}
 
 
 def chunk_counts(db: sqlite3.Connection) -> dict[str, int]:
-    return {p: n for p, n in db.execute("SELECT path, COUNT(*) FROM chunks GROUP BY path")}
+    rows = db.execute("SELECT path, COUNT(*) FROM chunks GROUP BY path")
+    return dict(memory.counted(rows, "chunk_counts", 2048))
 
 
 def record_attempt(db: sqlite3.Connection, path: str, status: str, error: str | None = None) -> None:
@@ -264,11 +272,20 @@ def _unchanged_rows(db: sqlite3.Connection, path: str, rows: list[tuple], vector
     """Stored rows of `path` that already hold a new row's exact key, heading,
     text and vector bytes. Returns ({new position: row id}, position updates).
     Comparing the vector itself keeps a damaged one from surviving."""
+    # A changed single-section file cannot reuse its old row. Avoid asking
+    # the vector extension to materialize a block just to discard that row.
+    if len(rows) == 1 and not db.execute(
+            "SELECT 1 FROM chunks WHERE path=? AND embed_key IS ? AND heading IS ? AND text=? LIMIT 1",
+            (path, keys[0], rows[0][1], rows[0][2])).fetchone():
+        return {}, []
     stored: dict[tuple, list] = {}
+    used = 0
     for rid, key, heading, text, blob, *place in db.execute(
             "SELECT c.id,c.embed_key,c.heading,c.text,v.embedding,c.mtime,c.chunk_index,"
             "c.start_line,c.end_line FROM chunks c LEFT JOIN vec_chunks v ON v.rowid=c.id "
             "WHERE c.path=? ORDER BY c.chunk_index DESC", (path,)):
+        used += 1024 + 4*(len(heading or "") + len(text)) + len(blob or b"")
+        memory.check("previous_snapshot", used, config.MEMORY_BYTES // 8)
         stored.setdefault((key, heading, text, blob), []).append((rid, tuple(place)))
     kept, moved = {}, []
     if stored:
@@ -352,9 +369,10 @@ def forget_file(db: sqlite3.Connection, path: str) -> None:
 
 def delete_path(db: sqlite3.Connection, path: str, *, keep_catalog=False, keep=frozenset()) -> None:
     """Remove a file's rows and vectors, except the row ids in `keep`."""
+    rows = db.execute("SELECT id FROM chunks WHERE path = ?", (path,))
+    ids = memory.collect((r for r in rows if r[0] not in keep), "deleted_rows", 128)
     if not keep_catalog:
         db.execute("DELETE FROM catalog WHERE rowid=(SELECT rowid FROM files WHERE path=?)", (path,))
-    ids = [r for r in db.execute("SELECT id FROM chunks WHERE path = ?", (path,)) if r[0] not in keep]
     if ids:
         db.executemany("DELETE FROM vec_chunks WHERE rowid = ?", ids)
         if keep:
@@ -390,33 +408,91 @@ def current_bytes(path: str, version: str | None) -> bytes | None:
     if not version:
         return None
     try:
-        data = vault.resolve_readable(path).read_bytes()
+        data = memory.read_bytes(vault.resolve_readable(path))
     except (vault.VaultError, OSError, RuntimeError):
         return None
     return data if version_of(data) == version else None
 
 
+def _evidence(hit):
+    return {name: value for name in ("path", "heading", "text", "version", "start_line", "end_line")
+            if (value := getattr(hit, name)) is not None}
+
+
+def _cost(row):
+    return len(json.dumps(row, ensure_ascii=False, separators=(",", ":")))
+
+
+def _semantic_order(hits, query):
+    """Keep the lead and corroboration. Break close ties in the remaining
+    results by direct body evidence, then cost including the entire citation.
+    Return every hit with its original score and complete source range."""
+    from .recall import _terms
+    terms = _terms(query[:2048])
+
+    def priority(hit):
+        words = _terms(hit.text[:config.CHUNK_CHARS]) if terms else set()
+        return (-len(terms & words), _cost(_evidence(hit)), -hit.score)
+
+    start = 2
+    while start < len(hits):
+        end = start + 1
+        while end < len(hits) and hits[end].score >= hits[start].score * .98:
+            end += 1
+        if end > start + 1:
+            hits[start:end] = sorted(hits[start:end], key=priority)
+        start = end
+    return hits
+
+
+@memory.bounded
 def search(db, query_vec, k=8, *, allowed=None) -> list[Hit]:
-    return _rank(db, query_vec, k, allowed=allowed)
+    hits = _rank(db, query_vec, k, allowed=allowed)
+    if isinstance(query_vec, embed._QueryVector) and len(hits) > 3:
+        return _semantic_order(hits, query_vec.text)
+    return hits
 
 
+@memory.bounded
+def semantic_context(db, query, *, k=5, budget=1800):
+    """Budget compact JSON characters. Report every omitted citation outside
+    the evidence array so callers can request a version-checked range."""
+    config.require("semantic")
+    if not 2 <= budget <= 32000 or not 1 <= k <= 100:
+        raise ValueError("budget must be 2..32000 and k must be 1..100")
+    rows, omitted = [], []
+    used = 2
+    for hit in search(db, embed.embed_query(query), k):
+        row = _evidence(hit)
+        cost = _cost(row)
+        if used + cost + bool(rows) <= budget:
+            used += cost + bool(rows)
+            rows.append(row)
+        else:
+            omitted.append(dict(path=hit.path, version=hit.version, start_line=hit.start_line,
+                                end_line=hit.end_line, required_chars=cost+2))
+    return dict(evidence=rows, chars=used, budget=budget, partial=bool(omitted),
+                coverage="top_k", omitted=omitted)
+
+
+@memory.bounded
 def search_hybrid(db, query_text, query_vec, k=8) -> list[Hit]:
     return _rank(db, query_vec, k, terms=re.findall(r"\w+", query_text)[:32])
 
 
 def _rank(db, vector, k, *, allowed=None, terms=None):
-    import json
     from .index import file_signature
     config.require("semantic")
     validate(db)
     identity = embed.model_identity(refresh=True)
     if not embed.is_verifiable(identity):
         raise RuntimeError("cannot verify model identity")
-    if isinstance(vector, embed._QueryVector) and vector.identity != identity:
+    if isinstance(vector, embed._QueryVector) and vector.identity is not None and vector.identity != identity:
         raise RuntimeError("query model changed before search")
     k = max(1, min(k, 100))
     pool = max(20, k*4)
     checked = {}
+    used = 0
     while True:
         if allowed is None:
             vectors = db.execute("SELECT rowid,distance FROM vec_chunks WHERE embedding MATCH ? "
@@ -435,6 +511,7 @@ def _rank(db, vector, k, *, allowed=None, terms=None):
             for i,(rid,) in enumerate(words):
                 scores[rid] = scores.get(rid, 0) + 1/(61+i)
         out, seen = [], set()
+        result_bytes = 0
         for rid in sorted(scores, key=scores.get, reverse=True):
             row = db.execute("SELECT c.path,c.heading,c.text,f.mtime,f.version,c.start_line,c.end_line,"
                              "f.signature FROM chunks c JOIN files f ON f.path=c.path WHERE c.id=?",
@@ -447,14 +524,21 @@ def _rank(db, vector, k, *, allowed=None, terms=None):
             key = path, version
             if key not in checked:
                 data = current_bytes(path, version)
-                checked[key] = (data.decode("utf-8").splitlines(keepends=True)
-                                if data is not None and first else data)
+                if data is not None and first:
+                    decoded = data.decode("utf-8")
+                    used += 12*len(data) + 160*memory.line_count(decoded)
+                    memory.check("search_sources", used, config.MEMORY_BYTES // 8)
+                    checked[key] = decoded.splitlines(keepends=True)
+                else:
+                    checked[key] = bool(data)
             if not checked[key]:
                 continue
             if first:
                 text = "".join(checked[key][first-1:last])
             if (path, text) in seen:
                 continue
+            result_bytes += 1024 + 24*(len(path) + len(heading or "") + len(text))
+            memory.check("search_results", result_bytes, config.MEMORY_BYTES // 8)
             seen.add((path, text))
             out.append(Hit(path, heading or "", text, scores[rid], mtime, version, first, last))
             if len(out) == k:
@@ -464,8 +548,11 @@ def _rank(db, vector, k, *, allowed=None, terms=None):
         pool = min(pool * 2, 4096)
 
 
-def all_paths(db: sqlite3.Connection) -> set[str]:
-    return {r[0] for r in db.execute("SELECT DISTINCT path FROM chunks")}
+def all_paths(db: sqlite3.Connection, *, include_snapshots=False) -> set[str]:
+    sql = "SELECT DISTINCT path FROM chunks"
+    if include_snapshots:
+        sql += " UNION SELECT path FROM files"
+    return {r[0] for r in memory.counted(db.execute(sql), "known_paths", 2048)}
 
 
 def stats(db: sqlite3.Connection) -> dict:

@@ -14,7 +14,7 @@ from bisect import bisect_right
 from dataclasses import dataclass
 from typing import Iterator
 
-from . import config
+from . import config, memory
 from .markdown import Structure, parse
 
 # Bump when chunking output changes for the same input; it is part of the
@@ -81,12 +81,15 @@ def _pack(text: str, size: int, overlap: int) -> Iterator[tuple[int, str]]:
 
 def chunk_markdown(path: str, md: str, *, structure: Structure | None = None) -> list[Chunk]:
     out = []
+    cost = 0
     for heading, section, start in _sections(md, structure or parse(md)):
         offsets = [0]
         for line in section.splitlines(keepends=True):
             offsets.append(offsets[-1] + len(line))
         for offset, piece in _pack(section, config.CHUNK_CHARS, config.CHUNK_OVERLAP):
             if piece:
+                cost += 2048 + 16*(len(heading) + len(piece))
+                memory.check("chunks", cost, config.MEMORY_BYTES // 8)
                 first = start + bisect_right(offsets, offset) - 1
                 last = start + bisect_right(offsets, offset+len(piece)-1) - 1
                 out.append(Chunk(path, heading, piece, len(out), first, last))
@@ -98,7 +101,10 @@ def chunk_text(path: str, text: str) -> list[Chunk]:
     or heading parsing (the markdown chunker would mis-split code). Just packs the
     raw text into ~CHUNK_CHARS windows. Used for everything that isn't markdown."""
     out: list[Chunk] = []
+    cost = 0
     for idx, (_, piece) in enumerate(_pack(text, config.CHUNK_CHARS, config.CHUNK_OVERLAP)):
         if piece.strip():
+            cost += 2048 + 16*len(piece)
+            memory.check("chunks", cost, config.MEMORY_BYTES // 8)
             out.append(Chunk(path=path, heading="", text=piece, chunk_index=idx))
     return out
