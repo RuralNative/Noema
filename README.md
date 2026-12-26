@@ -6,7 +6,9 @@
 
 [Releases](https://github.com/RuralNative/Noema/releases) · [CI](https://github.com/RuralNative/Noema/actions/workflows/ci.yml) · [Issues](https://github.com/RuralNative/Noema/issues) · [Specification](docs/SPEC.md) · [Changelog](CHANGELOG.md)
 
-## Noema 0.3.1
+**Memory limits.** The default budget is 2,000,000,000 bytes per launch. [Configure a smaller budget or enforce the limit with Linux cgroup v2](docs/MEMORY.md). A separate embedding provider requires additional memory.
+
+## Noema 0.3.2
 
 Use the 37 Model Context Protocol (MCP) tools to search, follow links, read a section or make a version-checked edit. For example, use `search_text` to find a project, `get_outline` to locate a decision and `get_note_range` to quote the revised delivery date. Check the linked notes for corrections.
 
@@ -14,7 +16,7 @@ A cooperating Python host can also [retrieve context before each request](#autom
 
 [PR #10](https://github.com/RuralNative/Noema/pull/10) merged into `main` after [v0.2.0](https://github.com/RuralNative/Noema/blob/v0.2.0/docs/SPEC.md). This source includes those changes and further work on selection, reliability and speed.
 
-| Behavior | v0.2.0 | 0.3.1 source |
+| Behavior | v0.2.0 | 0.3.2 source |
 | --- | --- | --- |
 | Getting context | Explicit MCP calls | MCP calls plus an optional host request adapter |
 | Indexing | Embeddings required | Lexical by default, semantic by explicit opt-in |
@@ -40,7 +42,7 @@ cortex-index --version
 cortex-index profile
 ```
 
-Expect `RuralNative/Noema 0.3.1` and, in a clean environment, the capabilities `graph` and `recall`. The profile command does not open an index.
+Expect `RuralNative/Noema 0.3.2` and, in a clean environment, the capabilities `graph` and `recall`. The profile command does not open an index.
 
 ### Try a saved note without a model
 

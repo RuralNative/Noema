@@ -199,3 +199,17 @@ def require(*names: str) -> None:
     for name in names:
         if name not in CAPABILITIES:
             raise PermissionError(f"{name} disabled")
+
+
+def _bytes(name: str, default: int, low: int, high: int) -> int:
+    raw = os.environ.get(name, str(default))
+    if not re.fullmatch(r"[0-9]{1,10}", raw) or not low <= int(raw) <= high:
+        raise ValueError(f"{name} must be {low}..{high} decimal bytes")
+    return int(raw)
+
+
+MEMORY_BYTES = _bytes("CORTEX_MEMORY_BYTES", 2_000_000_000, 256_000_000, 2_000_000_000)
+CACHE_BYTES = _bytes("CORTEX_CACHE_BYTES", min(32_000_000, MEMORY_BYTES // 16), 0, MEMORY_BYTES // 8)
+if os.environ.get("CORTEX_REQUIRE_CONTAINMENT", "0") not in ("0", "1"):
+    raise ValueError("CORTEX_REQUIRE_CONTAINMENT must be 0 or 1")
+REQUIRE_CONTAINMENT = os.environ.get("CORTEX_REQUIRE_CONTAINMENT") == "1"

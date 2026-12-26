@@ -29,7 +29,8 @@ import hashlib
 import re
 import unicodedata
 from dataclasses import dataclass, field
-from functools import lru_cache
+
+from . import memory
 
 _ATX = re.compile(r"^ {0,3}(#{1,6})(?:[ \t]+(.*?))?[ \t]*$")
 _CLOSING_HASHES = re.compile(r"(?:^|[ \t]+)#+[ \t]*$")
@@ -122,7 +123,7 @@ def _frontmatter_end(lines: list[str]) -> int:
 def frontmatter_parts(text: str):
     if not text.startswith("---"):
         return None
-    lines = text.splitlines(keepends=True)
+    lines = memory.lines(text)
     end = _frontmatter_end(lines)
     if end:
         return lines[0], "".join(lines[1:end-1]), lines[end-1], "".join(lines[end:])
@@ -130,6 +131,10 @@ def frontmatter_parts(text: str):
 
 
 def parse(text: str) -> Structure:
+    # Lines, offsets, integers, sets, Unicode copies and temporary parser maps.
+    peak = 4096 + 32*len(text) + 384*memory.line_count(text)
+    if peak > 65536:
+        memory.admit("parse", peak)
     lines = text.splitlines()
     n = len(lines)
     i = _frontmatter_end(lines)
@@ -158,6 +163,15 @@ def parse(text: str) -> Structure:
                 raw.append((ln, len(h.group(1)), title))
         i += 1
 
+    # A long parent title repeated in thousands of normalized child paths
+    # can otherwise dwarf the note itself.
+    lengths = [0] * 7
+    expanded = 0
+    for _, level, title in raw:
+        lengths[level:] = [len(title)] + [0] * (6-level)
+        expanded += sum(lengths)
+    if raw:
+        memory.admit("headings", peak + 2048*len(raw) + 24*expanded)
     headings: list[Heading] = []
     stack: list[tuple[int, str]] = []
     seen_paths: dict[tuple, int] = {}
@@ -202,14 +216,15 @@ def parse(text: str) -> Structure:
 _SHARED_CHARS = 256_000
 
 
-@lru_cache(maxsize=16)
-def _shared(text: str) -> Structure:
-    return parse(text)
-
-
 def parse_shared(text: str) -> Structure:
-    """`parse` for readers that see the same note repeatedly. The key is the
-    complete text, so a changed note can never match an earlier structure.
-    Callers must have just read `text` through the usual access checks and must
-    not modify the result. Few notes are held, and very long ones never are."""
-    return _shared(text) if len(text) <= _SHARED_CHARS else parse(text)
+    """Only share structure for freshly authorized, identical text."""
+    if len(text) > _SHARED_CHARS:
+        return parse(text)
+    previous = memory.lookup(parse_shared, text)
+    if previous is not None:
+        return previous
+    # Source, split lines, slugs and titles at up to four bytes per character,
+    # offsets, code-line sets, dataclass fields, path pointers and LRU nodes.
+    count = memory.line_count(text)
+    charge = 4096 + 32*len(text) + 384*count + 1536*min(count, text.count("#"))
+    return memory.cached(parse_shared, text, charge, lambda: parse(text))

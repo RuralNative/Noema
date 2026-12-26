@@ -2,7 +2,7 @@
 # mcp<2 pin, fork URLs. Original: Gustav-Proxi/cortex, Apache License 2.0.
 [project]
 name = "cortex"
-version = "0.3.1"
+version = "0.3.2"
 description = "Noema provides source-backed Obsidian context for agents through MCP tools and a Python request adapter."
 readme = "README.md"
 requires-python = ">=3.10"

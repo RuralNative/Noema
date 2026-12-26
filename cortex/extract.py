@@ -7,6 +7,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from . import memory
+
 # Read-as-is: plain text / markup / source code / config. The generic text chunker
 # windows these; only markdown gets the heading-aware chunker.
 TEXT_EXTS = {
@@ -35,14 +37,20 @@ def is_supported(path: Path) -> bool:
 def extract_text(path: Path, data: bytes | None = None) -> str:
     """A partial PDF or decoding failure must never replace a good snapshot."""
     if data is None:
-        data = path.read_bytes()
+        data = memory.read_bytes(path)
     if path.suffix.lower() in TEXT_EXTS:
         return data.decode("utf-8")
     if path.suffix.lower() != ".pdf":
         raise ValueError("unsupported extraction")
     from io import BytesIO
     from pypdf import PdfReader
-    pages = [page.extract_text() for page in PdfReader(BytesIO(data)).pages]
+    pages = []
+    size = 0
+    for page in PdfReader(BytesIO(data)).pages:
+        text = page.extract_text()
+        size += len(text or "") + 128
+        memory.check("pdf_text", size, memory.source_limit())
+        pages.append(text)
     if not pages or any(not page or not page.strip() for page in pages):
         raise ValueError("incomplete PDF extraction")
     return "\n\n".join(pages)

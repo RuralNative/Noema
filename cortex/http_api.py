@@ -31,7 +31,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs
 
-from . import __version__, claude, config, embed, graphintel, index, links, store, vault
+from . import __version__, claude, config, embed, graphintel, index, links, memory, store, vault
 
 # The local web UI ("Cortex Desktop", browser-served) lives here and is served
 # same-origin with the API below, so the UI's fetches need no CORS relaxation.
@@ -72,8 +72,10 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _body(self):
         n = int(self.headers.get("Content-Length", "0"))
-        if not 0 < n <= 8 * 1024 * 1024:
+        memory.check("request", n, 8 * 1024 * 1024)
+        if n <= 0:
             raise ValueError("invalid content length")
+        memory.admit("request", n*32)
         raw = self.rfile.read(n)
         if len(raw) != n:
             raise ValueError("incomplete body")
@@ -94,7 +96,17 @@ class _Handler(BaseHTTPRequestHandler):
                 (not origin or origin == "http://" + self.headers["Host"]))
 
     # --- routes --------------------------------------------------------------
+    def _request(self, handle):
+        try:
+            with memory.operation():
+                handle()
+        except memory.ResourceLimit as exc:
+            self._send(503 if exc.retryable else 413, exc.to_dict())
+
     def do_GET(self):
+        self._request(self._get)
+
+    def _get(self):
         if not self._local():
             return self._send(403, {"error": "local requests only"})
         u = urlparse(self.path)
@@ -172,12 +184,14 @@ class _Handler(BaseHTTPRequestHandler):
             self._send(403, {"error": "capability denied"})
         except (ValueError, TypeError):
             self._send(400, {"error": "invalid request"})
+        except (memory.ResourceLimit, MemoryError):
+            raise
         except Exception:
             self._send(500, {"error": "operation failed"})
 
     def _serve_file(self, full) -> None:
         """Serve a file's raw bytes (images / PDFs) with its mime type. Loopback."""
-        data = full.read_bytes()
+        data = memory.read_bytes(full)
         ctype = mimetypes.guess_type(str(full))[0] or "application/octet-stream"
         self.send_response(200)
         self.send_header("Content-Type", ctype if ctype in {"image/jpeg", "image/png", "image/webp", "image/gif"} else "application/octet-stream")
@@ -199,7 +213,7 @@ class _Handler(BaseHTTPRequestHandler):
             target = WEBAPP_DIR / "index.html"   # SPA fallback
             if not target.is_file():
                 return self._send(404, {"error": "not found"})
-        data = target.read_bytes()
+        data = memory.read_bytes(target)
         ctype = mimetypes.guess_type(str(target))[0] or "application/octet-stream"
         self.send_response(200)
         self.send_header("Content-Type", ctype)
@@ -219,6 +233,9 @@ class _Handler(BaseHTTPRequestHandler):
         self._send(200, vault.write_bytes(rel, raw))
 
     def do_POST(self):
+        self._request(self._post)
+
+    def _post(self):
         if not self._local():
             return self._send(403, {"error": "local requests only"})
         u = urlparse(self.path)
@@ -301,19 +318,56 @@ class _Handler(BaseHTTPRequestHandler):
             self._send(403, {"error": "capability denied"})
         except (ValueError, TypeError):
             self._send(400, {"error": "invalid request"})
+        except (memory.ResourceLimit, MemoryError):
+            raise
         except Exception:
             self._send(500, {"error": "operation failed"})
 
 
+class _Server(ThreadingHTTPServer):
+    """Bound workers before ThreadingMixIn creates a thread for a socket."""
+    request_queue_size = 8
+
+    def __init__(self, *args):
+        self.slots = threading.BoundedSemaphore(memory.WORKERS)
+        super().__init__(*args)
+
+    def process_request(self, request, client_address):
+        request.settimeout(15)
+        if not self.slots.acquire(blocking=False):
+            try:
+                body = json.dumps(memory.ResourceLimit("concurrency", retryable=True).to_dict()).encode()
+                request.settimeout(.25)
+                request.sendall(b"HTTP/1.0 503 Busy\r\nContent-Type: application/json\r\n"
+                                b"Connection: close\r\n\r\n" + body)
+            except OSError:
+                pass
+            finally:
+                self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self.slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self.slots.release()
+
+
 def make_server(port: int | None = None) -> ThreadingHTTPServer:
     config.require("http")
-    return ThreadingHTTPServer(("127.0.0.1", config.HTTP_API_PORT if port is None else port), _Handler)
+    return _Server(("127.0.0.1", config.HTTP_API_PORT if port is None else port), _Handler)
 
 
 def serve(port: int | None = None) -> None:
     srv = make_server(port)
     print(f"cortex http api on http://127.0.0.1:{srv.server_address[1]}")
-    srv.serve_forever()
+    with srv:
+        srv.serve_forever()
 
 
 def start_in_thread(port: int | None = None) -> ThreadingHTTPServer:

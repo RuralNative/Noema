@@ -30,7 +30,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import config, embed, extract, markdown, store, vault
+from . import config, embed, extract, markdown, memory, store, vault
 from .chunk import chunk_markdown, chunk_text, chunker_signature
 from .markdown import version_of
 
@@ -52,6 +52,8 @@ def _short_error(e: BaseException) -> str:
     """A privacy-safe failure reason for logs and the `files` table: exception
     class plus a content-free code. Never the message — provider and OS errors
     can echo note text, URLs or file paths."""
+    if isinstance(e, memory.ResourceLimit):
+        return "resource_limit"
     if isinstance(e, embed.EmbedError):
         return f"EmbedError(code={e.code})"
     if isinstance(e, OSError):
@@ -76,27 +78,35 @@ def _belongs_to_reconciled(pid: str) -> bool:
 
 
 def _scan(root, external):
-    def fail(exc):
-        raise exc
-    out = []
     if root.resolve() != root or not root.is_dir():
         raise OSError("root unavailable")
-    for folder, dirs, names in os.walk(root, onerror=fail):
-        base = Path(folder)
-        if external:
-            dirs[:] = [d for d in dirs if not d.startswith(".") and d not in config.EXTERNAL_IGNORE_DIRS]
-        else:
-            dirs[:] = [d for d in dirs if not vault._ignored(path_id(base/d)+"/")]
-        for name in names:
-            p = base/name
-            if (not external and p.suffix.lower() != ".md") or p.is_symlink():
-                continue
-            if external:
-                if not vault.external_allowed(p) or p.stat().st_size > config.MAX_INDEX_FILE_BYTES:
+    out, pending = [], [root]
+    while pending:
+        base = pending.pop()
+        if base.is_symlink():
+            continue
+        folders = []
+        with os.scandir(base) as listing:
+            for entry in listing:
+                if entry.is_symlink():
                     continue
-            elif vault._ignored(path_id(p)):
-                continue
-            out.append(p)
+                p = base/entry.name
+                directory = entry.is_dir()
+                if directory:
+                    if external:
+                        if entry.name.startswith(".") or entry.name in config.EXTERNAL_IGNORE_DIRS:
+                            continue
+                    elif vault._ignored(path_id(p)+"/"):
+                        continue
+                elif external:
+                    if not vault.external_allowed(p) or p.stat().st_size > config.MAX_INDEX_FILE_BYTES:
+                        continue
+                elif p.suffix.lower() != ".md" or vault._ignored(path_id(p)):
+                    continue
+                count = len(out) + len(pending) + len(folders) + 1
+                memory.check("discovery", count*8192, config.MEMORY_BYTES // 8)
+                (folders if directory else out).append(p)
+        pending.extend(reversed(folders))
     return out
 
 
@@ -105,7 +115,8 @@ def iter_notes():
 
 
 def iter_external():
-    return [p for root in config.EXTRA_ROOTS for p in _scan(root, True)]
+    return memory.collect((p for root in config.EXTRA_ROOTS for p in _scan(root, True)),
+                          "external_roots", 8192)
 
 
 def _discover():
@@ -178,6 +189,7 @@ def _snapshot_current(rec: dict | None, version: str, signature: str, identity: 
             and rec["signature"] == signature and embed.is_verifiable(identity))
 
 
+@memory.bounded
 def index_file_report(db, path: Path, *, force: bool = False, reuse: bool = True,
                       identity: str | None = None) -> FileResult:
     """Index one file. `identity` is the embedding identity for this run (the
@@ -200,7 +212,7 @@ def index_file_report(db, path: Path, *, force: bool = False, reuse: bool = True
     rec = store.file_record(db, pid)
     md = extract.is_markdown(path)
     try:
-        data = path.read_bytes()
+        data = memory.read_bytes(path)
         version = version_of(data)
         identity = identity or identity_for_run(False)
         sig = chunker_signature(md)
@@ -223,6 +235,8 @@ def index_file_report(db, path: Path, *, force: bool = False, reuse: bool = True
                        json.dumps({c.heading: c.chunk_index for c in reversed(chunks) if c.heading},
                                   ensure_ascii=False),
                        json.dumps(vault._wiki_targets(structure)))
+        memory.admit("index", len(chunks)*(1536 + 8*config.EMBED_DIM)
+                     + 16*sum(len(c.text)+len(c.heading) for c in chunks))
         inputs = [embed.document_input(c.heading, c.text) for c in chunks]
         # Unknown model digest: no key is stored and nothing is reused, now or later.
         keys = [embed.document_key(identity, sig, i) if verifiable and identity != "lexical" else None for i in inputs]
@@ -234,17 +248,25 @@ def index_file_report(db, path: Path, *, force: bool = False, reuse: bool = True
             if reuse and k is not None and first.setdefault(k, i) != i:
                 continue                     # same exact key earlier in this file
             todo.append(i)
-        fresh = embed.embed_documents([inputs[i] for i in todo]) if todo else []
-        if len(fresh) != len(todo):
-            raise embed.EmbedError(f"provider returned {len(fresh)} vectors for {len(todo)} chunks",
-                                   code="bad_batch_count")
         vectors: list = [cached.get(k) if k else None for k in keys]
-        for i, vec in zip(todo, fresh):
-            vectors[i] = vec
+        # Keep only one bounded batch of expanded floats. Prepare all packed
+        # blobs before opening the transaction, including in no-reuse mode.
+        offset = 0
+        while offset < len(todo):
+            width = memory.batch_size() if config.EMBED_BATCH else 1
+            positions = todo[offset:offset+width]
+            if offset % 64 == 0 or config.EMBED_BATCH:
+                memory.admit("vectors", len(positions)*config.EMBED_DIM*128)
+            fresh = embed.embed_documents([inputs[i] for i in positions])
+            if len(fresh) != len(positions):
+                raise embed.EmbedError("wrong document vector count", code="bad_batch_count")
+            for i, vec in zip(positions, fresh):
+                vectors[i] = store._serialize(vec)
+            offset += len(positions)
         for i, k in enumerate(keys):
             if vectors[i] is None and k in first:
                 vectors[i] = vectors[first[k]]
-    except (KeyboardInterrupt, SystemExit):
+    except (KeyboardInterrupt, SystemExit, memory.ResourceLimit, MemoryError):
         raise                                # nothing written; last snapshot intact
     except Exception as e:                   # one bad file never kills the run
         store.record_attempt(db, pid, FAILED, _short_error(e))
@@ -254,7 +276,7 @@ def index_file_report(db, path: Path, *, force: bool = False, reuse: bool = True
         try:
             st2 = path.stat()
             same = (_belongs_to_reconciled(pid) and st2.st_mtime == st.st_mtime and st2.st_size == st.st_size
-                    and version_of(path.read_bytes()) == version)
+                    and version_of(memory.read_bytes(path)) == version)
         except FileNotFoundError:
             same = False
         if not same:
@@ -269,7 +291,7 @@ def index_file_report(db, path: Path, *, force: bool = False, reuse: bool = True
         store.record_attempt(db, pid, CHANGED, "source changed while indexing")
         return FileResult(CHANGED, chunks=(rec or {}).get("chunks") or 0,
                           embedded=len(todo), reused=len(chunks) - len(todo) if identity != "lexical" else 0)
-    except (KeyboardInterrupt, SystemExit):
+    except (KeyboardInterrupt, SystemExit, memory.ResourceLimit, MemoryError):
         raise
     except Exception as e:
         store.record_attempt(db, pid, FAILED, _short_error(e))
@@ -285,6 +307,7 @@ def index_file(db, path: Path, *, force: bool = False) -> int:
     return r.chunks if r.status == INDEXED else 0
 
 
+@memory.bounded
 def build(full: bool = False, reuse: bool = True, quiet: bool = False) -> dict:
     """Reconcile the store with disk; returns a run report (counts only).
 
@@ -304,7 +327,7 @@ def _build(db, full: bool, reuse: bool, quiet: bool, *, background=False) -> dic
     identity = watcher_identity(db) if background else None
     files, complete = _discover()
     on_disk = {path_id(p) for p in files}
-    known = store.all_paths(db) | set(store.all_file_records(db))
+    known = store.all_paths(db, include_snapshots=True)
     pruned = 0
     for stale in known - on_disk:               # vanished from disk (reconciled roots only)
         if complete and prune_missing(db, stale):
@@ -359,6 +382,7 @@ FRESH, DIRTY, NOT_INDEXED, ORPHANED = "fresh", "dirty", "not_indexed", "orphaned
 STALE_SIGNATURE, UNVERIFIED = "stale_signature", "unverified"
 
 
+@memory.bounded
 def index_status(path: str = "", limit: int = 50) -> dict:
     """Source/index coverage as of now. Hashes each source file and compares
     it with the version and indexing signature of its last committed snapshot
@@ -383,7 +407,7 @@ def index_status(path: str = "", limit: int = 50) -> dict:
     disk = {}
     for p in files:
         try:
-            disk[path_id(p)] = (p, version_of(vault.resolve_readable(path_id(p)).read_bytes()))
+            disk[path_id(p)] = (p, version_of(memory.read_bytes(vault.resolve_readable(path_id(p)))))
         except (OSError, vault.VaultError):
             disk[path_id(p)] = (p, None)
     db = store.connect()
@@ -478,6 +502,15 @@ def search(query: str, k: int) -> None:
 
 
 def main(argv=None) -> int:
+    try:
+        with memory.operation():
+            return _main(argv)
+    except memory.ResourceLimit as exc:
+        print(json.dumps(exc.to_dict()), file=sys.stderr)
+        return 1
+
+
+def _main(argv=None) -> int:
     from . import __version__
     p = argparse.ArgumentParser(prog="cortex.index")
     p.add_argument("--version", action="version", version=f"RuralNative/Noema {__version__}")
@@ -507,7 +540,8 @@ def main(argv=None) -> int:
     args = p.parse_args(argv)
     if args.cmd == "profile":
         print(json.dumps({"project": "RuralNative/Noema", "version": __version__,
-                          "schema": store.SCHEMA_VERSION, "catalog": store.CATALOG,
+                          "memory_bytes": config.MEMORY_BYTES, "cache_bytes": config.CACHE_BYTES,
+                          "contained": memory.CONTAINED, "schema": store.SCHEMA_VERSION, "catalog": store.CATALOG,
                           "capabilities": sorted(config.CAPABILITIES), "exec_flag": config.ALLOW_EXEC}))
     elif args.cmd == "build":
         r = build(full=args.full, reuse=not args.no_reuse)

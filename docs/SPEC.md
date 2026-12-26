@@ -1,6 +1,6 @@
 # Noema reliability and request context
 
-Version 0.3.1 extends the eight 0.2 contracts below. Five principles apply to
+Version 0.3.2 extends the eight 0.2 contracts below. Five principles apply to
 the engine and future changes.
 
 1. Obsidian vaults are the supported foundation. State tested conventions and limits.
@@ -54,7 +54,7 @@ checks do not provide a filesystem snapshot across concurrent edits.
 For a batch of related manual searches inside one trusted caller, a Python
 host can wrap its calls in `with cortex.embed.query_cache():`. The default
 outside this scope is still one embedding per query. Inside the scope up
-to 64 distinct vectors are held in memory in insertion order, keyed by
+to 64 distinct vectors are held in memory in least-recently-used order, keyed by
 the verified model identity and a digest of the exact prefixed input.
 Treat these vectors as sensitive. Do not share a scope across users.
 Copied execution contexts inherit the batch until it closes. Independent
@@ -275,7 +275,8 @@ Unicode matching, section spans and depth/count bounds.
 in_frontmatter, in_code, version` and `source: "file"`.
 
 Outlines, sections and literal search keep the parsed structure of up to 16
-recently read notes (256,000 characters each at most) in process memory. Every
+recently read notes (256,000 characters each at most) in process memory.
+These structures and scoped query vectors share the [byte budget](MEMORY.md). Every
 call still checks access and reads the current file. A structure is reused only
 when the complete text is identical, so an edit is always parsed again.
 On systems with directory-relative reads, literal and regex searches use
@@ -620,3 +621,10 @@ never by running an old writer on an upgraded file.
 - The index still contains full note text. Keep `CORTEX_DB` private.
 - Tests use only synthetic notes, temporary directories and a fake Ollama on an
   ephemeral loopback port. They never touch `~/.cortex` or a real vault.
+
+
+## Semantic evidence under a character budget
+
+For manual semantic search using the vector returned by `embed_query`, the first two hits anchor the result. Among subsequent hits within 2% of the group's best similarity, prefer more distinct query terms in the body, then a shorter complete cited JSON row, then higher similarity. This gives supporting evidence a chance to fit beside the lead passages. The overlap comparison uses the first 2,048 query characters and one configured chunk of body text. It never cuts returned text. Scores remain raw similarities and can be out of order within a group. The top-k membership, raw numeric-vector order, hybrid fusion and strict recall policy are unchanged. The query vector carries its input until released. Treat it as sensitive.
+
+Python callers can use `store.semantic_context(db, query, k=5, budget=1800)`. The budget counts Unicode characters in the compact evidence array including delimiters, paths, headings, text, versions and available ranges. Accepted bounds are 2 through 32,000 characters and 1 through 100 hits. A complete row either fits or goes on the omitted list. The outer status and continuation records are separate from this budget. Check `partial`, `chars` and `omitted` for each response. Coverage is limited to the retrieved top k. Each omitted record gives the minimum array size for that hit alone. Use `vault.read_range` with its path, lines and expected version for a text source. Requery after a conflict. Extracted sources without lines require another search with enough space or separate authorized access. A small context cannot guarantee every fact or both sides of a conflict.

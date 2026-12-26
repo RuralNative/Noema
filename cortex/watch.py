@@ -19,7 +19,7 @@ from pathlib import Path
 from watchdog.events import FileSystemEventHandler
 from watchdog.observers import Observer
 
-from . import config, index, store
+from . import config, index, memory, store
 from contextlib import closing
 
 
@@ -40,6 +40,9 @@ class _Handler(FileSystemEventHandler):
             super().dispatch(event)
         except Exception as e:
             self.reconcile = True
+            if isinstance(e, memory.ResourceLimit):
+                print("! watcher resource_limit; check index status and retry")
+                return
             print(f"! watch error: {type(e).__name__}"
                   + (f" on {getattr(event, 'src_path', '?')}" if config.LOG_PATHS else ""))
 
@@ -47,6 +50,9 @@ class _Handler(FileSystemEventHandler):
         if not src.lower().endswith(".md"):
             return
         with self._lock:
+            if src not in self._pending and len(self._pending) >= 1024:
+                self.reconcile = True
+                return
             self._pending[src] = time.monotonic()
             self._attempts.pop(src, None)
 
@@ -67,7 +73,7 @@ class _Handler(FileSystemEventHandler):
             rel = str(Path(src_path).relative_to(config.VAULT_PATH))
         except ValueError:
             return
-        with closing(store.connect()) as db:
+        with memory.operation(), closing(store.connect()) as db:
             index.prune_missing(db, rel)
 
     def on_modified(self, event):
@@ -105,7 +111,7 @@ class _Handler(FileSystemEventHandler):
             return
         failed = set(ready)
         try:
-            with closing(store.connect()) as db:
+            with memory.operation(), closing(store.connect()) as db:
                 identity = index.watcher_identity(db)
                 for src in ready:
                     result = index.index_file_report(db, Path(src), identity=identity)
@@ -121,7 +127,9 @@ class _Handler(FileSystemEventHandler):
                     continue
                 n = self._attempts.pop(src, 0)
                 if src in failed:
-                    if n < 2:
+                    if len(self._pending) >= 1024:
+                        self.reconcile = True
+                    elif n < 2:
                         self._pending[src] = time.monotonic()
                         self._attempts[src] = n+1
                     else:
@@ -142,7 +150,7 @@ def main() -> int:
             if handler.reconcile:
                 handler.reconcile = False
                 try:
-                    with closing(store.connect()) as db:
+                    with memory.operation(), closing(store.connect()) as db:
                         if not index._build(db, False, True, True, background=True)["complete"]:
                             print("! incomplete reconciliation")
                 except Exception as exc:

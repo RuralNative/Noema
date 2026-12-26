@@ -27,6 +27,7 @@ import stat
 import subprocess
 import tempfile
 import threading
+import weakref
 from bisect import bisect_right
 from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass, field
@@ -38,7 +39,7 @@ from pathlib import Path
 import yaml
 from ruamel.yaml import YAML as _RoundTripYAML
 
-from . import config, extract
+from . import config, extract, memory
 from .markdown import Structure, frontmatter_parts, parse as parse_structure, parse_shared, version_of
 
 try:
@@ -104,6 +105,7 @@ def rel_of(p: Path) -> str:
 
 @lru_cache(maxsize=8)
 def _exclusions(patterns: tuple[str, ...]):
+    memory.check("patterns", sum(1+len(p) for p in patterns)*128, 2_000_000)
     return re.compile("|".join(fnmatch.translate(os.path.normcase(p)) for p in patterns) or "(?!)")
 
 
@@ -123,7 +125,7 @@ def _ensure_allowed(rel: str) -> None:
 
 # --- safe write primitives ---------------------------------------------------
 
-_LOCKS: dict[str, threading.Lock] = {}
+_LOCKS = weakref.WeakValueDictionary()
 _LOCKS_GUARD = threading.Lock()
 
 
@@ -183,7 +185,7 @@ def _locked(*rels: str, attachment=False):
 
 
 def _read_current(full: Path) -> bytes | None:
-    return full.read_bytes() if full.is_file() else None
+    return memory.read_bytes(full) if full.is_file() else None
 
 
 def _current_version(data: bytes | None) -> str:
@@ -219,6 +221,14 @@ def _decode(data: bytes | None) -> str:
         raise VaultError("cannot edit invalid UTF-8") from exc
 
 
+def _write_data(content):
+    limit = memory.source_limit()
+    memory.check("write", len(content), limit)
+    data = content if isinstance(content, bytes) else content.encode("utf-8")
+    memory.check("write", len(data), limit)
+    return data
+
+
 def _atomic_write(full: Path, content: str | bytes, guard=None) -> None:
     """Write `content` to `full` atomically and durably: a temp file in the same
     directory, flushed and fsync'd, then `os.replace`d into place (atomic on
@@ -229,11 +239,12 @@ def _atomic_write(full: Path, content: str | bytes, guard=None) -> None:
     The temp name is a dotfile ending in `.tmp` (not `*.md`), so the watcher and
     the indexer both ignore it; only the final `os.replace` surfaces.
     """
+    data = _write_data(content)
     full.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=str(full.parent), prefix=f".{full.name}.", suffix=".tmp")
     try:
         with os.fdopen(fd, "wb") as f:
-            f.write(content if isinstance(content, bytes) else content.encode("utf-8"))
+            f.write(data)
             f.flush()
             os.fsync(f.fileno())
         # Preserve the prior file's mode on overwrite — os.replace swaps in a new
@@ -310,10 +321,11 @@ def iter_notes(folder: str | None = None, *, include_links=False):
         # its own stat call. Unreadable directories are skipped, as os.walk does.
         try:
             with os.scandir(directory) as listing:
-                entries = list(listing)
+                entries = memory.collect(listing, "directory", 1024)
         except OSError:
             continue
         for entry in entries:
+            memory.check("listing", (len(pending)+len(notes)+1)*2048, config.MEMORY_BYTES // 8)
             rel = prefix + entry.name
             try:
                 is_folder = entry.is_dir()
@@ -330,12 +342,40 @@ def iter_notes(folder: str | None = None, *, include_links=False):
 
 # --- frontmatter -------------------------------------------------------------
 
+def _check_yaml(raw):
+    # Scalar tokens, comments and round-trip nodes can cost far more than
+    # the raw text. Repeated aliases can expand again when converted to JSON.
+    if len(raw) > 128:
+        memory.admit("frontmatter", len(raw)*768)
+    if "&" in raw and "*" in raw:
+        expanded, anchors, stack = 0, {}, []
+        for event in yaml.parse(raw):
+            if isinstance(event, yaml.events.CollectionStartEvent):
+                stack.append((event.anchor, expanded))
+                expanded += 256
+            elif isinstance(event, yaml.events.CollectionEndEvent):
+                anchor, start = stack.pop()
+                if anchor:
+                    anchors[anchor] = expanded - start
+            elif isinstance(event, yaml.events.ScalarEvent):
+                size = 256 + 24*len(event.value)
+                expanded += size
+                if event.anchor:
+                    anchors[event.anchor] = size
+            elif isinstance(event, yaml.events.AliasEvent):
+                if event.anchor not in anchors:  # recursive reference
+                    raise memory.ResourceLimit("frontmatter_alias")
+                expanded += anchors[event.anchor]
+            memory.check("frontmatter_alias", expanded, config.MEMORY_BYTES // 16)
+
+
 def split_frontmatter(md: str) -> tuple[dict, str]:
     parts = frontmatter_parts(md)
     if not parts:
         return {}, md
     _, raw, _, body = parts
     try:
+        _check_yaml(raw)
         data = yaml.safe_load(raw)
     except yaml.YAMLError:
         data = None
@@ -351,12 +391,13 @@ def _join_frontmatter(fm: dict, body: str) -> str:
 
 # --- read --------------------------------------------------------------------
 
+@memory.bounded
 def read_note(rel: str) -> str:
     _ensure_allowed(rel)
     full = resolve(rel)
     if not full.is_file():
         raise VaultError(f"note not found: {rel}")
-    return full.read_text(encoding="utf-8", errors="replace")
+    return memory.read_text(full)
 
 
 def external_allowed(p: Path) -> bool:
@@ -372,8 +413,9 @@ def external_allowed(p: Path) -> bool:
     return False
 
 
+@memory.bounded
 def read_any(path_id: str) -> str:
-    return resolve_readable(path_id).read_text(encoding="utf-8", errors="replace")
+    return memory.read_text(resolve_readable(path_id))
 
 
 def write_bytes(rel: str, data: bytes, expected_version: str = ABSENT) -> dict:
@@ -428,9 +470,10 @@ def _read_source(path_id: str) -> tuple[Path, bytes]:
     full = resolve_readable(path_id)
     if full.suffix.lower() not in extract.TEXT_EXTS:
         raise VaultError(f"not a text file: {path_id}")
-    return full, full.read_bytes()
+    return full, memory.read_bytes(full)
 
 
+@memory.bounded
 def read_range(path_id: str, start_line: int = 1, end_line: int = 0,
                max_chars: int = 0, expected_version: str = "") -> dict:
     """Bounded read of whole lines [start_line, end_line] (1-based, inclusive;
@@ -451,7 +494,7 @@ def read_range(path_id: str, start_line: int = 1, end_line: int = 0,
     if expected_version and expected_version.strip() != v:
         raise VersionConflict(path_id, expected_version.strip(), v)
     text = data.decode("utf-8", errors="replace")
-    lines = text.splitlines(keepends=True)
+    lines = memory.lines(text)
     total = len(lines)
     if start_line > total + 1:
         raise VaultError(f"start_line {start_line} is beyond the end ({total} lines)")
@@ -486,6 +529,7 @@ def read_range(path_id: str, start_line: int = 1, end_line: int = 0,
     }
 
 
+@memory.bounded
 def outline(path_id: str, max_headings: int = 0, max_depth: int = 0) -> dict:
     """Heading outline with line spans and sizes, from the current source.
     `max_depth` keeps levels <= N; `max_headings` caps the list (0 = no cap)."""
@@ -496,6 +540,7 @@ def outline(path_id: str, max_headings: int = 0, max_depth: int = 0) -> dict:
     total = len(hs)
     if max_headings and int(max_headings) > 0:
         hs = hs[: int(max_headings)]
+    memory.admit("outline", sum(2048 + 24*sum(map(len, h.path)) for h in hs))
     return {
         "path": path_id,
         "version": version_of(data),
@@ -510,12 +555,13 @@ def outline(path_id: str, max_headings: int = 0, max_depth: int = 0) -> dict:
     }
 
 
+@memory.bounded
 def metadata(rel: str) -> dict:
     """Frontmatter + structural stats for a note (no body)."""
     full = resolve(rel)
     if not full.is_file():
         raise VaultError(f"note not found: {rel}")
-    data = full.read_bytes()
+    data = memory.read_bytes(full)
     md = data.decode("utf-8", errors="replace")
     fm, body = split_frontmatter(md)
     structure = parse_structure(md)
@@ -534,12 +580,14 @@ def metadata(rel: str) -> dict:
 
 # --- write / mutate ----------------------------------------------------------
 
+@memory.bounded
 def write_note(rel: str, content: str, overwrite: bool = True,
                expected_version: str = "") -> dict:
     """Create/overwrite a note. `expected_version` makes it a participating
     write: "absent" = create-only, "sha256:…" = the note must still be exactly
     that version; on mismatch nothing is written (VersionConflict)."""
     _ensure_allowed(rel)
+    data = _write_data(content)
     with _locked(rel) as (full,):
         cur, guard = _precondition(rel, full, expected_version)
         existed = cur is not None
@@ -549,7 +597,7 @@ def write_note(rel: str, content: str, overwrite: bool = True,
             # Identical content: skip the .trash backup and the rewrite entirely, so
             # a repeated identical overwrite doesn't churn .trash or trigger a needless
             # re-embed. (.trash is not auto-pruned; this keeps it from filling up.)
-            return {"path": rel, "action": "unchanged", "bytes": len(content.encode()),
+            return {"path": rel, "action": "unchanged", "bytes": len(data),
                     "version": version_of(cur)}
         if guard is not None:
             guard()                 # don't even leave a backup for a stale write
@@ -557,25 +605,27 @@ def write_note(rel: str, content: str, overwrite: bool = True,
         if existed:  # a full overwrite replaces all prior content — keep a recoverable copy
             res["backup"] = _to_trash(full, move=False)
         try:
-            _atomic_write(full, content, guard)
-        except VersionConflict:
+            _atomic_write(full, data, guard)
+        except (VersionConflict, memory.ResourceLimit):
             if "backup" in res:     # undo the backup copy; the write never happened
                 try:
                     os.unlink(config.VAULT_PATH / res["backup"])
                 except OSError:
                     pass
             raise
-        res["bytes"] = len(content.encode())
-        res["version"] = version_of(content.encode("utf-8"))
+        res["bytes"] = len(data)
+        res["version"] = version_of(data)
         return res
 
 
+@memory.bounded
 def append_note(rel: str, content: str, expected_version: str = "") -> dict:
     _ensure_allowed(rel)
     with _locked(rel) as (full,):
         cur, guard = _precondition(rel, full, expected_version)
         existing = _decode(cur)
         sep = "" if (not existing or existing.endswith("\n")) else "\n"
+        memory.check("write", len(cur or b"") + len(sep) + len(_write_data(content)), memory.source_limit())
         new = existing + sep + content
         _atomic_write(full, new, guard)
     return {"path": rel, "action": "appended", "bytes": len(new.encode()),
@@ -593,6 +643,7 @@ def _line_offsets(md: str) -> list[int]:
     return offs
 
 
+@memory.bounded
 def patch_section(rel: str, heading: str, content: str, mode: str = "append",
                   expected_version: str = "", occurrence: int = 0) -> dict:
     """Insert under an ATX heading. mode: append | prepend | replace.
@@ -608,6 +659,7 @@ def patch_section(rel: str, heading: str, content: str, mode: str = "append",
         cur, guard = _precondition(rel, full, expected_version)
         if cur is None:
             raise VaultError(f"note not found: {rel}")
+        memory.check("write", len(content)+len(heading), memory.source_limit())
         md = _decode(cur)
         st = parse_structure(md)
         found = st.find(heading)
@@ -632,6 +684,7 @@ def patch_section(rel: str, heading: str, content: str, mode: str = "append",
             "version": version_of(md.encode("utf-8"))}
 
 
+@memory.bounded
 def set_frontmatter(rel: str, key: str, value, expected_version: str = "") -> dict:
     """Set one frontmatter property, preserving the rest of the YAML block's
     formatting and comments (round-tripped via ruamel — no reflow of untouched
@@ -655,6 +708,7 @@ def _with_property(md: str, key: str, value) -> str:
     opening, raw, closing, body = parts or ("---"+nl, "", "---"+nl, md)
     y = _RoundTripYAML()
     y.preserve_quotes = True
+    _check_yaml(raw)
     data = y.load(raw)
     if data is None:
         data = {}
@@ -709,7 +763,7 @@ def list_notes(folder: str | None = None, limit: int | None = None) -> list[str]
 def list_folders() -> list[str]:
     root = config.VAULT_PATH.resolve()
     out = []
-    for p in sorted(root.rglob("*")):
+    for p in sorted(memory.collect(root.rglob("*"), "folders", 2048)):
         if not p.is_symlink() and p.is_dir():
             # Lexical relative path so a symlinked dir (e.g. the .obsidian
             # plugin symlink → ~/cortex) is matched by IGNORE_GLOBS and skipped
@@ -785,18 +839,21 @@ def _search_bytes(sources, rel: str) -> bytes | None:
     # Literal search also covers notes above the indexed reader's limit.
     # Keep rejecting nonregular files and short reads of smaller notes.
     full = resolve_readable(rel)
-    return full.read_bytes() if full.stat().st_size > config.MAX_INDEX_FILE_BYTES else None
+    return memory.read_bytes(full) if full.stat().st_size > config.MAX_INDEX_FILE_BYTES else None
 
 
+@memory.bounded
 def search_text(query: str, regex: bool = False, case_sensitive: bool = False,
                 folder: str | None = None, k: int = 50) -> list[TextHit]:
     """Literal or regex grep across vault markdown. Returns path:line matches,
     each with its enclosing heading and the version of the bytes it came from."""
     from .recall import _Sources
 
+    memory.check("pattern", len(query)*512, config.MEMORY_BYTES // 16)
     flags = 0 if case_sensitive else re.IGNORECASE
     pat = re.compile(query if regex else re.escape(query), flags)
     hits: list[TextHit] = []
+    used = 0
     # A literal holding a line break can never match one line.
     one_line = bool(query) and not regex and len((query + ".").splitlines()) == 1
     needle = (query if case_sensitive else query.lower()).encode() if one_line and query.isascii() else None
@@ -818,7 +875,7 @@ def search_text(query: str, regex: bool = False, case_sensitive: bool = False,
                 st = parse_shared(text)
                 found = _line_matches(pat, text, st)
             else:
-                found = ((i, m.start()) for i, line in enumerate(text.splitlines(), 1)
+                found = ((i, m.start()) for i, line in enumerate(memory.lines(text, keepends=False), 1)
                          if (m := pat.search(line)))
             for i, column in found:
                 if v is None:                   # parse and hash once, only for files that hit
@@ -826,6 +883,8 @@ def search_text(query: str, regex: bool = False, case_sensitive: bool = False,
                     v = version_of(data)
                 h = st.heading_at(i)
                 start = max(0, column - 70)
+                used += 3072 + (24*sum(map(len, h.path)) if h else 0)
+                memory.check("literal_results", used, config.MEMORY_BYTES // 8)
                 hits.append(TextHit(
                     path=rel, line=i, text=st.lines[i - 1][start:start + 200].strip(),
                     heading=h.breadcrumb if h else "", heading_path=list(h.path) if h else [],
@@ -839,13 +898,14 @@ def search_text(query: str, regex: bool = False, case_sensitive: bool = False,
     return hits
 
 
+@memory.bounded
 def search_frontmatter(field: str, value: str | None = None) -> list[str]:
     """Notes whose frontmatter has `field` (== `value` if given). Great for the
     property-organised vault: type/status/domain live in YAML, not as tags."""
     out = []
     want = None if value is None else str(value).lower()
     for rel in iter_notes():
-        fm, _ = split_frontmatter(resolve(rel).read_text(encoding="utf-8", errors="replace"))
+        fm, _ = split_frontmatter(memory.read_text(resolve(rel)))
         if field not in fm:
             continue
         if want is None:
@@ -875,6 +935,7 @@ def backlinks(rel: str) -> list[str]:
     return [e["source"] for e in link_graph()["edges"] if e["target"] == rel]
 
 
+@memory.bounded
 def link_graph() -> dict:
     from .links import _Index, _resolve_wiki
     config.require("graph")
@@ -882,10 +943,13 @@ def link_graph() -> dict:
     notes = list(iter_notes())
     allowed = set(notes)
     nodes, edges, seen = [], [], set()
+    used = 0
     for rel in notes:
-        md = resolve(rel).read_text(encoding="utf-8", errors="replace")
+        md = memory.read_text(resolve(rel))
         fm, body = split_frontmatter(md)
         parent = str(Path(rel).parent)
+        used += 4096 + 8*len(md)
+        memory.check("graph", used, config.MEMORY_BYTES // 8)
         tags = fm.get("tags")
         nodes.append({
             "id": rel,
@@ -900,6 +964,8 @@ def link_graph() -> dict:
             matches, _ = _resolve_wiki(ix, rel, target)
             dst = matches[0] if len(matches) == 1 and matches[0] in allowed else None
             if dst and dst != rel and (rel, dst) not in seen:
+                used += 2048 + 8*(len(rel)+len(dst))
+                memory.check("graph", used, config.MEMORY_BYTES // 8)
                 seen.add((rel, dst))
                 edges.append({"source": rel, "target": dst})
     return {"nodes": nodes, "edges": edges}

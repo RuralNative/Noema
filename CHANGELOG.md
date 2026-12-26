@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.3.2 — Noema
+
+- Set a default memory budget of 2,000,000,000 bytes per launch. Bound cache
+  retention, working sets and concurrency, and report resource refusals.
+  [Linux cgroup v2 setup](docs/MEMORY.md) provides hard containment.
+  Other launches use preventive checks. Allow separate memory for embeddings.
+- Keep the first two manual semantic hits and order later near ties by query
+  coverage and the size of each complete cited passage. The optional Python
+  helper `store.semantic_context` reports which hits did not fit. See the
+  [semantic evidence contract](docs/SPEC.md#semantic-evidence-under-a-character-budget).
+- Target 6 MiB of SQLite page cache per connection and avoid loading an old
+  vector when a single replacement row cannot match. Keep exact verification
+  for possible matches and retain the existing WAL and sync policy. Short
+  edit times still vary, and memory checks add cost to small reads.
+- Keep the `cortex` package, commands and index schema. Existing v0.3.1
+  databases need no migration.
+
 ## 0.3.1 — Noema
 
 - Embed repeated sections of a note once, rewrite only the index rows an edit

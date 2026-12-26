@@ -13,7 +13,7 @@ from contextlib import closing
 from datetime import date
 from pathlib import Path
 
-from . import config, markdown, store, vault
+from . import config, markdown, memory, store, vault
 from .markdown import fold, frontmatter_parts, version_of
 
 _STOP = set("a an the is are do does did what which where when who how why i we our my "
@@ -148,6 +148,7 @@ class _Sources(dict):
     def __init__(self):
         super().__init__()
         self.ranges = {}
+        self.used = 0
         self.root = None
 
     def load_ranges(self, db, keys):
@@ -178,7 +179,7 @@ class _Sources(dict):
         limit = config.MAX_INDEX_FILE_BYTES
         if not _DIRECTORY_READS:
             full = vault.resolve_readable(path)
-            return full.read_bytes() if full.stat().st_size <= limit else None
+            return memory.read_bytes(full) if full.stat().st_size <= limit else None
 
         # Index paths are normalized, relative POSIX names. Anchor the
         # directory once per request, never follow a symlink at any step.
@@ -219,6 +220,9 @@ class _Sources(dict):
                 if (not stat.S_ISREG(current.st_mode) or not os.path.samestat(info, current)
                         or current.st_size > limit):
                     return None
+                memory.check("source", current.st_size, memory.source_limit())
+                if current.st_size > 65536:
+                    memory.admit("source", current.st_size*12)
                 data = source.read(current.st_size + 1)
                 return data if len(data) == current.st_size else None
         except FileNotFoundError as exc:
@@ -245,7 +249,10 @@ def _read(db, key, cache, terms):
         data = cache.read(path)
         if data is None or version_of(data) != version:
             return None
-        cache[path] = data.decode("utf-8").splitlines(keepends=True)
+        text = data.decode("utf-8")
+        cache.used += 12*len(text) + 160*memory.line_count(text)
+        memory.check("recall_sources", cache.used, config.MEMORY_BYTES // 8)
+        cache[path] = text.splitlines(keepends=True)
     lines = cache[path]
     if i == -1 or not first:
         parts = frontmatter_parts("".join(lines))
@@ -535,6 +542,13 @@ class Client:
         self.selective = selective
 
     def retrieve(self, request: str, *, timeout_ms=250):
+        try:
+            with memory.operation():
+                return self._retrieve(request, timeout_ms=timeout_ms)
+        except memory.ResourceLimit as exc:
+            return {**_result("unavailable", reason="resource_limit"), **exc.to_dict()}
+
+    def _retrieve(self, request: str, *, timeout_ms=250):
         if not self.enabled or "recall" not in config.CAPABILITIES:
             return _result("disabled")
         if self.root != config.VAULT_PATH:

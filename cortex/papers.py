@@ -4,7 +4,7 @@ it as APA + BibTeX. Network via stdlib urllib (CrossRef + arXiv public APIs).
 """
 from __future__ import annotations
 
-from . import __version__, config
+from . import __version__, config, memory
 import json
 import os
 import re
@@ -27,7 +27,10 @@ def _get(url: str, accept: str = "application/json", timeout: int = 20) -> bytes
     config.require("network")
     req = urllib.request.Request(url, headers={"Accept": accept, "User-Agent": _UA})
     with urllib.request.urlopen(req, timeout=timeout) as r:
-        return r.read()
+        limit = min(4_000_000, config.MEMORY_BYTES // 128)
+        data = r.read(limit + 1)
+        memory.check("paper_response", len(data), limit)
+        return data
 
 
 def _from_crossref(doi: str) -> dict:
