@@ -1,0 +1,23 @@
+# Documentation only. Never loaded by the guidance plugin.
+# Replace all three /absolute/... placeholders before enabling.
+mcp_servers:
+  noema:
+    enabled: false
+    command: "/absolute/reviewed/noema-venv/bin/cortex-server"
+    args: []
+    env:
+      CORTEX_VAULT: "/absolute/owner-approved/vault"
+      CORTEX_DB: "/absolute/private/state/index.db"
+      CORTEX_CAPABILITIES: ""
+      CORTEX_EXTRA_ROOTS: ""
+      CORTEX_ALLOW_EXEC: "0"
+      CORTEX_LOG_PATHS: "0"
+      CORTEX_MEMORY_BYTES: "512000000"
+      CORTEX_CACHE_BYTES: "8000000"
+      CORTEX_REQUIRE_CONTAINMENT: "0"
+    sampling:
+      enabled: false
+    tools:
+      include: [search_text, get_outline, get_section, get_note_range, list_notes]
+      resources: false
+      prompts: false
