@@ -1,0 +1,10 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "noema",
+  "version": "1.0.0",
+  "description": "Noema vault retrieval setup for Hermes",
+  "author": {"name": "RuralNative"},
+  "repository": "https://github.com/RuralNative/Noema",
+  "homepage": "https://github.com/RuralNative/Noema",
+  "license": "Apache-2.0"
+}

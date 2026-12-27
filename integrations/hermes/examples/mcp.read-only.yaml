@@ -1,0 +1,27 @@
+# Documentation only. Never loaded by the guidance plugin.
+# Recommended after explicit provisioning; never enable with placeholder paths.
+# Use only an owner-approved dedicated local Ollama endpoint.
+mcp_servers:
+  noema:
+    enabled: false
+    command: "/absolute/reviewed/noema-venv/bin/cortex-server"
+    args: []
+    env:
+      CORTEX_VAULT: "/absolute/owner-approved/vault"
+      CORTEX_DB: "/absolute/private/state/index.db"
+      CORTEX_CAPABILITIES: "semantic"
+      OLLAMA_HOST: "http://127.0.0.1:11435"
+      CORTEX_EMBED_MODEL: "nomic-embed-text:latest"
+      CORTEX_EMBED_DIM: "768"
+      CORTEX_EXTRA_ROOTS: ""
+      CORTEX_ALLOW_EXEC: "0"
+      CORTEX_LOG_PATHS: "0"
+      CORTEX_MEMORY_BYTES: "2000000000"
+      CORTEX_CACHE_BYTES: "32000000"
+      CORTEX_REQUIRE_CONTAINMENT: "0"
+    sampling:
+      enabled: false
+    tools:
+      include: [list_notes, search_text, semantic_search, hybrid_search, get_outline, get_note_range]
+      resources: false
+      prompts: false
