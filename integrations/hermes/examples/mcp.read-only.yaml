@@ -1,5 +1,6 @@
 # Documentation only. Never loaded by the guidance plugin.
-# Replace all three /absolute/... placeholders before enabling.
+# Recommended after explicit provisioning; never enable with placeholder paths.
+# Use only an owner-approved dedicated local Ollama endpoint.
 mcp_servers:
   noema:
     enabled: false
@@ -8,16 +9,19 @@ mcp_servers:
     env:
       CORTEX_VAULT: "/absolute/owner-approved/vault"
       CORTEX_DB: "/absolute/private/state/index.db"
-      CORTEX_CAPABILITIES: ""
+      CORTEX_CAPABILITIES: "semantic"
+      OLLAMA_HOST: "http://127.0.0.1:11435"
+      CORTEX_EMBED_MODEL: "nomic-embed-text:latest"
+      CORTEX_EMBED_DIM: "768"
       CORTEX_EXTRA_ROOTS: ""
       CORTEX_ALLOW_EXEC: "0"
       CORTEX_LOG_PATHS: "0"
-      CORTEX_MEMORY_BYTES: "512000000"
-      CORTEX_CACHE_BYTES: "8000000"
+      CORTEX_MEMORY_BYTES: "2000000000"
+      CORTEX_CACHE_BYTES: "32000000"
       CORTEX_REQUIRE_CONTAINMENT: "0"
     sampling:
       enabled: false
     tools:
-      include: [search_text, get_outline, get_section, get_note_range, list_notes]
+      include: [list_notes, search_text, semantic_search, hybrid_search, get_outline, get_note_range]
       resources: false
       prompts: false
