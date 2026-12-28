@@ -316,6 +316,8 @@ def build(full: bool = False, reuse: bool = True, quiet: bool = False) -> dict:
     `full` re-chunks every file regardless (exact vectors are still reused
     unless `reuse=False`). Unlike upstream, a full build never wipes first: each
     file's old snapshot stays until its replacement commits."""
+    if config.INDEX_READ_ONLY:
+        raise RuntimeError("only the index owner can rebuild a shared index")
     db = store.connect()
     try:
         return _build(db, full, reuse, quiet)
@@ -526,6 +528,7 @@ def _main(argv=None) -> int:
     s.add_argument("-k", type=int, default=8)
 
     sub.add_parser("profile", help="show capabilities and component identity without opening an index")
+    sub.add_parser("verify-shared", help="verify an existing shared index without initializing or writing it")
     sub.add_parser("stats", help="show index stats")
 
     st = sub.add_parser("status", help="source/index freshness report (JSON)")
@@ -543,6 +546,12 @@ def _main(argv=None) -> int:
                           "memory_bytes": config.MEMORY_BYTES, "cache_bytes": config.CACHE_BYTES,
                           "contained": memory.CONTAINED, "schema": store.SCHEMA_VERSION, "catalog": store.CATALOG,
                           "capabilities": sorted(config.CAPABILITIES), "exec_flag": config.ALLOW_EXEC}))
+    elif args.cmd == "verify-shared":
+        if not config.INDEX_READ_ONLY:
+            p.error("verify-shared requires CORTEX_INDEX_READ_ONLY=1")
+        from contextlib import closing
+        with closing(store.connect()):
+            print("Shared index is readable with matching layout, vault, mode and approved roots.")
     elif args.cmd == "build":
         r = build(full=args.full, reuse=not args.no_reuse)
         return 0 if r["complete"] else 1

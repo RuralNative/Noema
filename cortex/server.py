@@ -437,6 +437,8 @@ def reindex() -> str:
     """Refresh the index incrementally. Semantic mode can call a provider.
     Returns index stats plus this run's per-state counts (indexed / unchanged /
     failed / changed_during_run / pruned, chunks embedded vs reused)."""
+    if config.INDEX_READ_ONLY:
+        return _json({"error": "shared_index_read_only"})
     # quiet: build's progress lines must never reach stdout in stdio mode.
     run = index.build(full=False, quiet=True)
     with _db() as db:

@@ -1,0 +1,9 @@
+name: noema
+version: '2.0.0'
+description: Private Obsidian indexing and source-backed retrieval with owner-selected capabilities.
+author: RuralNative
+license: Apache-2.0
+requires_hermes: '>=1.0.7'
+python_runtime: external
+provides_hooks:
+  - pre_llm_call

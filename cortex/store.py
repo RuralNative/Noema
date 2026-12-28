@@ -67,6 +67,24 @@ def validate(db: sqlite3.Connection, *, lexical=False) -> None:
 
 def connect() -> sqlite3.Connection:
     memory.admit("database", 8*1024*1024 + 4096*config.EMBED_DIM)
+    if config.INDEX_READ_ONLY:
+        db = sqlite3.connect(config.DB_PATH.absolute().as_uri() + "?mode=ro", uri=True, timeout=5)
+        try:
+            db.enable_load_extension(True)
+            sqlite_vec.load(db)
+            db.enable_load_extension(False)
+            db.execute("PRAGMA query_only=ON")
+            if not _ready(db):
+                raise RuntimeError("read-only index is not initialized; ask its owner to build it")
+            validate(db)
+            from .vault import external_allowed
+            for (path,) in db.execute("SELECT DISTINCT path FROM chunks WHERE path >= '/' AND path < '0'"):
+                if not external_allowed(Path(path)):
+                    raise RuntimeError("shared index contains material outside this profile's approved extra roots")
+            return db
+        except BaseException:
+            db.close()
+            raise
     config.ensure_dirs()
     db = sqlite3.connect(str(config.DB_PATH), timeout=30)
     try:

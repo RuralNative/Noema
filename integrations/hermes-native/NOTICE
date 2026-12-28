@@ -1,0 +1,32 @@
+Cortex (RuralNative/cortex)
+
+This product is an independent fork of Cortex by Vaishak G Kumar
+(Gustav-Proxi), https://github.com/Gustav-Proxi/cortex
+Copyright 2026 Vaishak G Kumar (Gustav-Proxi)
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Modifications in this fork (from upstream revision
+6f43e67391a027740c782178d739a63f55805c34 onward) are by the contributors to
+https://github.com/RuralNative/cortex and are licensed under the same terms.
+See CHANGELOG.md for what changed.
+
+This fork is not affiliated with, sponsored by or endorsed by the upstream
+author.
+
+Third-party Python dependencies are installed separately (not bundled) and
+keep their own licenses. As declared in the package metadata of the versions
+tested with 0.2.0, all are compatible with Apache-2.0:
+  sqlite-vec 0.1.9   MIT or Apache-2.0  https://github.com/asg017/sqlite-vec
+  mcp 1.30.0         MIT                https://github.com/modelcontextprotocol/python-sdk
+  watchdog 7.1.1     Apache-2.0         https://github.com/gorakhargosh/watchdog
+  PyYAML 6.0.4       MIT                https://github.com/yaml/pyyaml
+  ruamel.yaml 0.19.1 MIT                https://sourceforge.net/p/ruamel-yaml/
+  pypdf 7.3.1        BSD-3-Clause       https://github.com/py-pdf/pypdf
+sqlite-vec's wheel ships no license file; its license above is from package
+metadata only.
+
+JavaScript and font assets vendored under webapp/vendor/ come unchanged from
+upstream and keep their own licenses (MIT, ISC, BSD-3-Clause, Apache-2.0 for
+ColorBrewer schemes, SIL OFL 1.1 for fonts). Their copyright notices and
+license texts are reproduced in licenses/. The summary and the remaining
+provenance limits are in THIRD_PARTY_NOTICES.md and licenses/README.md.

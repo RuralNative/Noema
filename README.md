@@ -27,7 +27,7 @@ A cooperating Python host can also [retrieve context before each request](#autom
 
 ## Hermes Agent
 
-The [native Hermes integration preview](docs/HERMES.md) bundles the engine from this repository root and uses native Hermes dependency and MCP management. The historical `integrations/hermes` catalog package is guidance only. Use the native preview only at a separately reviewed pin; do not treat the old catalog listing as an approval of it.
+The [native Hermes integration preview](docs/HERMES.md) bundles the engine and active offline Web UI in `integrations/hermes-native` and uses native Hermes dependency and MCP management. The historical `integrations/hermes` catalog package is guidance only. Use the native preview only at a separately reviewed pin; do not treat the old catalog listing as an approval of it.
 
 ## Install from source
 

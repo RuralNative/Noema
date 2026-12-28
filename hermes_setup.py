@@ -59,6 +59,8 @@ def configure_parser(parser):
     p.add_argument("--state-dir", type=Path, help="Private index directory outside the vault")
     p.add_argument("--alias", choices=("noema", "cortex"), default="noema",
                    help="Use the historical cortex alias only if it is not already owned by another engine")
+    p.add_argument("--shared-index", action="store_true", help="Attach to the owner's initialized --state-dir read-only")
+    p.add_argument("--tool", action="append", help="Exact tool allowlist (repeat for each existing grant)")
     p.add_argument("--capability", action="append", choices=OPTIONS)
     p.add_argument("--extra-root", action="append", type=Path, default=[])
     p.add_argument("--pull-local-model", action="store_true",
@@ -91,6 +93,7 @@ def engine_env(binding):
         "CORTEX_CAPABILITIES": ",".join(binding["capabilities"]),
         "CORTEX_EXTRA_ROOTS": os.pathsep.join(binding["extra_roots"]),
         "CORTEX_ALLOW_EXEC": "0",
+        "CORTEX_INDEX_READ_ONLY": "1" if binding.get("shared_index") else "0",
         "OLLAMA_HOST": "http://127.0.0.1:11434",
         "CORTEX_EMBED_MODEL": "nomic-embed-text",
         "CORTEX_EMBED_DIM": "768",
@@ -112,7 +115,15 @@ def _allowlist(binding):
     for cap, tools in GROUPS.items():
         if cap in caps:
             names.extend(tools.split())
-    return sorted(names)
+    allowed = set(names)
+    if binding.get("shared_index"):
+        allowed.discard("reindex")
+    explicit = binding.get("tools")
+    if explicit is not None:
+        if not set(explicit) <= allowed:
+            raise ValueError("Exact tool list contains a tool outside the selected capabilities")
+        allowed = set(explicit)
+    return sorted(allowed)
 
 
 def _entry(binding, launcher, home):
@@ -154,13 +165,20 @@ def _binding(args, home, previous):
     for cap, required in REQUIRES.items():
         if cap in caps and not required <= caps:
             raise ValueError(f"{cap} also requires {', '.join(sorted(required))}")
+    if args.shared_index and (not args.state_dir or caps & {"write", "destructive", "http", "http-write", "generation", "semantic-watch"}):
+        raise ValueError("A shared-index reader needs an explicit state directory and read-only capabilities")
     binding = dict(vault=str(vault), state_dir=str(state), extra_roots=roots,
-                   capabilities=sorted(caps), alias=args.alias)
+                   capabilities=sorted(caps), alias=args.alias, shared_index=args.shared_index,
+                   tools=sorted(set(args.tool)) if args.tool is not None else (previous or {}).get("tools"))
     if previous and (previous.get("alias", "noema") != args.alias or
+                     previous.get("shared_index", False) != args.shared_index or
                      any(previous[k] != binding[k] for k in ("vault", "state_dir", "extra_roots"))):
         raise ValueError("Changing indexed sources or alias in place is refused; use a separate profile and new index")
-    if not previous and (state / "index.db").exists():
+    if not previous and not args.shared_index and (state / "index.db").exists():
         raise ValueError("Unowned existing index; use an empty state directory instead of adopting it in place")
+    if args.shared_index and not (state / "index.db").is_file():
+        raise ValueError("Shared index is missing; only the owner can initialize it")
+    _allowlist(binding)
     return binding
 
 
@@ -242,6 +260,9 @@ def run(ctx, args):
 
         if op == "setup" and "semantic" not in binding["capabilities"] and args.pull_local_model:
             raise ValueError("Model download requires explicit --capability semantic")
+        if binding.get("shared_index") and (op in {"refresh", "watch", "web", "http-mcp"}
+                                           or (op == "setup" and args.pull_local_model)):
+            raise ValueError("Only the index owner may refresh, watch, serve HTTP or download its model")
         _engine(binding)
         _private_state(Path(binding["state_dir"]))
         if op in {"setup", "refresh", "repair"}:
@@ -259,8 +280,9 @@ def run(ctx, args):
                     subprocess.run([ollama, "pull", "nomic-embed-text"], check=True, timeout=900)
                 if launch_engine(binding, "cortex.embed_probe", timeout=25):
                     raise ValueError("Local embedding probe failed; no new route activated")
-            if launch_engine(binding, "cortex.index", "build") != 0:
-                raise ValueError("Index reconciliation incomplete; no new MCP route activated")
+            action = "verify-shared" if binding.get("shared_index") else "build"
+            if launch_engine(binding, "cortex.index", action) != 0:
+                raise ValueError("Index verification or reconciliation failed; no new MCP route activated")
             if op in {"setup", "repair"}:
                 ctx.set_config("binding", binding)
                 if ctx.get_config("binding") != binding:
