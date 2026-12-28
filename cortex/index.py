@@ -550,8 +550,13 @@ def _main(argv=None) -> int:
         if not config.INDEX_READ_ONLY:
             p.error("verify-shared requires CORTEX_INDEX_READ_ONLY=1")
         from contextlib import closing
-        with closing(store.connect()):
-            print("Shared index is readable with matching layout, vault, mode and approved roots.")
+        with closing(store.connect()) as db:
+            if "semantic" in config.CAPABILITIES:
+                identity = identity_for_run()
+                expected = db.execute("SELECT value FROM meta WHERE key='watch_signature'").fetchone()
+                if not embed.is_verifiable(identity) or expected != (file_signature(Path("note.md"), identity),):
+                    raise RuntimeError("shared semantic index does not match the local provider, model and chunk signature")
+            print("Shared index is readable with matching layout, vault, mode, roots and semantic identity where enabled.")
     elif args.cmd == "build":
         r = build(full=args.full, reuse=not args.no_reuse)
         return 0 if r["complete"] else 1

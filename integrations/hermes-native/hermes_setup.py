@@ -57,6 +57,8 @@ def configure_parser(parser):
     p = sub.add_parser("setup", help="Review, initialize and connect a vault")
     p.add_argument("--vault", required=True, type=Path)
     p.add_argument("--state-dir", type=Path, help="Private index directory outside the vault")
+    p.add_argument("--lock-dir", type=Path, help="Existing private note-write lock directory for a coordinated cutover")
+    p.add_argument("--connect-timeout", type=float, help="Preserve an existing MCP startup timeout in seconds")
     p.add_argument("--alias", choices=("noema", "cortex"), default="noema",
                    help="Use the historical cortex alias only if it is not already owned by another engine")
     p.add_argument("--shared-index", action="store_true", help="Attach to the owner's initialized --state-dir read-only")
@@ -87,7 +89,7 @@ def configure_parser(parser):
 
 
 def engine_env(binding):
-    return {
+    env = {
         "CORTEX_VAULT": binding["vault"],
         "CORTEX_DB": str(Path(binding["state_dir"]) / "index.db"),
         "CORTEX_CAPABILITIES": ",".join(binding["capabilities"]),
@@ -98,6 +100,9 @@ def engine_env(binding):
         "CORTEX_EMBED_MODEL": "nomic-embed-text",
         "CORTEX_EMBED_DIM": "768",
     }
+    if binding.get("lock_dir"):
+        env["CORTEX_LOCK_DIR"] = binding["lock_dir"]
+    return env
 
 
 def _engine(binding):
@@ -127,9 +132,12 @@ def _allowlist(binding):
 
 
 def _entry(binding, launcher, home):
-    return {"command": launcher, "args": ["noema", "serve"],
+    entry = {"command": launcher, "args": ["noema", "serve"],
             "env": {"HERMES_HOME": str(home)}, "enabled": True,
             "sampling": {"enabled": False}, "tools": {"include": _allowlist(binding)}}
+    if binding.get("connect_timeout") is not None:
+        entry["connect_timeout"] = binding["connect_timeout"]
+    return entry
 
 
 def _enforce_owned(current, desired):
@@ -154,11 +162,22 @@ def _binding(args, home, previous):
     vault = args.vault.expanduser().resolve(strict=True)
     state = (args.state_dir or home / "noema-data").expanduser().resolve()
     roots = sorted({str(p.expanduser().resolve(strict=True)) for p in args.extra_root})
+    prior = previous or {}
+    lock_dir = args.lock_dir if args.lock_dir is not None else prior.get("lock_dir")
+    locks = Path(lock_dir).expanduser().resolve(strict=True) if lock_dir is not None else None
     if not vault.is_dir() or any(not Path(p).is_dir() for p in roots):
         raise ValueError("Vault and extra roots must be directories")
     for source in [vault, *map(Path, roots)]:
         if source == state or source in state.parents or state in source.parents:
             raise ValueError("The private index directory and all source roots must be separate")
+        if locks is not None and (locks == source or source in locks.parents or locks in source.parents):
+            raise ValueError("The private lock directory and all source roots must be separate")
+    if locks is not None:
+        info = locks.stat()
+        if not locks.is_dir() or stat.S_IMODE(info.st_mode) & 0o077 or (hasattr(os, "getuid") and info.st_uid != os.getuid()):
+            raise ValueError("Use an existing owner-only note-write lock directory")
+        if args.shared_index:
+            raise ValueError("A reader does not use note-write locks")
     if any(re.search(r"[," + re.escape(os.pathsep) + r"]", item) for item in roots):
         raise ValueError("Extra root names must not use engine path-list separators")
     caps = set(args.capability or ("graph", "recall"))
@@ -170,6 +189,15 @@ def _binding(args, home, previous):
     binding = dict(vault=str(vault), state_dir=str(state), extra_roots=roots,
                    capabilities=sorted(caps), alias=args.alias, shared_index=args.shared_index,
                    tools=sorted(set(args.tool)) if args.tool is not None else (previous or {}).get("tools"))
+    if locks is not None:
+        binding["lock_dir"] = str(locks)
+    if previous and previous.get("lock_dir") != binding.get("lock_dir"):
+        raise ValueError("Changing the lock directory requires coordinated retirement of all old writers")
+    timeout = args.connect_timeout if args.connect_timeout is not None else prior.get("connect_timeout")
+    if timeout is not None:
+        if not 1 <= timeout <= 600:
+            raise ValueError("Connection timeout must be between 1 and 600 seconds")
+        binding["connect_timeout"] = timeout
     if previous and (previous.get("alias", "noema") != args.alias or
                      previous.get("shared_index", False) != args.shared_index or
                      any(previous[k] != binding[k] for k in ("vault", "state_dir", "extra_roots"))):
