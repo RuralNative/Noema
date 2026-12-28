@@ -24,6 +24,32 @@ OPTIONS = ("graph", "recall", "semantic", "semantic-graph", "semantic-watch", "w
 REQUIRES = {"destructive": {"write"}, "http-write": {"http", "write"},
             "semantic-watch": {"semantic"}, "semantic-graph": {"semantic", "graph"},
             "generation": {"network", "http", "semantic"}}
+ENGINE_DEPS = ("sqlite-vec>=0.1.6,<0.2", "mcp>=1.2,<2", "watchdog>=4,<8",
+               "pyyaml>=6,<7", "ruamel.yaml>=0.18,<0.20", "pypdf>=4,<8")
+
+
+def provision_engine(launcher):
+    # Hermes uses MCP 2; the standalone Noema engine uses FastMCP 1.x.
+    # Have the native package manager build an isolated side environment.
+    argv = [launcher, "pm", "environment", "noema-engine-v2"]
+    for requirement in ENGINE_DEPS:
+        argv.extend(("--requirement", requirement))
+    result = subprocess.run(argv, check=True, stdout=subprocess.PIPE, text=True, timeout=180)
+    interpreter = Path(result.stdout.strip())
+    if not interpreter.is_absolute() or not interpreter.is_file():
+        raise ValueError("Native package manager did not return an engine interpreter")
+    return str(interpreter)
+
+
+def launch_engine(binding, module, *arguments, timeout=None, replace=False):
+    root = Path(__file__).resolve().parent
+    env = {k: v for k, v in os.environ.items() if not k.startswith("CORTEX_") and k != "OLLAMA_HOST"}
+    env.update(engine_env(binding))
+    argv = [binding["interpreter"], "-E", "-s", "-m", module, *arguments]
+    if replace and os.name == "posix":
+        os.chdir(root)
+        os.execve(argv[0], argv, env)
+    return subprocess.run(argv, cwd=root, env=env, timeout=timeout).returncode
 
 
 def configure_parser(parser):
@@ -31,16 +57,25 @@ def configure_parser(parser):
     p = sub.add_parser("setup", help="Review, initialize and connect a vault")
     p.add_argument("--vault", required=True, type=Path)
     p.add_argument("--state-dir", type=Path, help="Private index directory outside the vault")
+    p.add_argument("--alias", choices=("noema", "cortex"), default="noema",
+                   help="Use the historical cortex alias only if it is not already owned by another engine")
     p.add_argument("--capability", action="append", choices=OPTIONS)
     p.add_argument("--extra-root", action="append", type=Path, default=[])
     p.add_argument("--pull-local-model", action="store_true",
                    help="Allow Ollama to download nomic-embed-text into its current local model store")
     p.add_argument("--yes", action="store_true", help="Accept the displayed vault/index and data-access effects")
+    p = sub.add_parser("recall-on", help="Allow one authenticated sender and surface to receive automatic context")
+    p.add_argument("platform", choices=("slack", "telegram", "discord"))
+    p.add_argument("sender_id")
+    p.add_argument("session_id", help="Exact Hermes session ID approved to receive evidence")
+    p.add_argument("--yes", action="store_true", required=True,
+                   help="Confirm relevant source excerpts may be sent with this sender's turns")
     for command, help_text in {
         "status": "Report saved bindings and engine identity",
         "refresh": "Reconcile the private index using the saved configuration",
         "repair": "Refresh the index and restore the owned MCP binding",
         "disconnect": "Disable the owned MCP connection without deleting state",
+        "recall-off": "Stop automatic context for all senders in this profile",
         "serve": "Run the managed stdio endpoint (normally invoked by Hermes)",
         "watch": "Run one foreground filesystem watcher (stop with Ctrl-C)",
         "web": "Serve the bundled web UI and JSON API on loopback",
@@ -49,13 +84,8 @@ def configure_parser(parser):
         sub.add_parser(command, help=help_text)
 
 
-def _engine(binding):
-    # The CLI runs in a dedicated process. Never inherit an unrelated Noema
-    # installation's env aliases or remote model target into this engine.
-    for key in list(os.environ):
-        if key.startswith("CORTEX_") or key == "OLLAMA_HOST":
-            os.environ.pop(key, None)
-    os.environ.update({
+def engine_env(binding):
+    return {
         "CORTEX_VAULT": binding["vault"],
         "CORTEX_DB": str(Path(binding["state_dir"]) / "index.db"),
         "CORTEX_CAPABILITIES": ",".join(binding["capabilities"]),
@@ -64,7 +94,15 @@ def _engine(binding):
         "OLLAMA_HOST": "http://127.0.0.1:11434",
         "CORTEX_EMBED_MODEL": "nomic-embed-text",
         "CORTEX_EMBED_DIM": "768",
-    })
+    }
+
+
+def _engine(binding):
+    # Never inherit an unrelated Noema installation's source or model target.
+    for key in list(os.environ):
+        if key.startswith("CORTEX_") or key == "OLLAMA_HOST":
+            os.environ.pop(key, None)
+    os.environ.update(engine_env(binding))
     os.umask(0o077)
 
 
@@ -87,7 +125,7 @@ def _enforce_owned(current, desired):
     if current is None:
         return
     if not isinstance(current, dict) or any(current.get(k) != desired[k] for k in ("command", "args", "env")):
-        raise ValueError("Existing MCP alias 'noema' belongs to another installation; it was not changed")
+        raise ValueError("The requested MCP alias belongs to another installation; it was not changed")
 
 
 def _private_state(path):
@@ -116,9 +154,11 @@ def _binding(args, home, previous):
     for cap, required in REQUIRES.items():
         if cap in caps and not required <= caps:
             raise ValueError(f"{cap} also requires {', '.join(sorted(required))}")
-    binding = dict(vault=str(vault), state_dir=str(state), extra_roots=roots, capabilities=sorted(caps))
-    if previous and any(previous[k] != binding[k] for k in ("vault", "state_dir", "extra_roots")):
-        raise ValueError("Changing indexed sources in place can expose old excerpts; use a separate profile and new index")
+    binding = dict(vault=str(vault), state_dir=str(state), extra_roots=roots,
+                   capabilities=sorted(caps), alias=args.alias)
+    if previous and (previous.get("alias", "noema") != args.alias or
+                     any(previous[k] != binding[k] for k in ("vault", "state_dir", "extra_roots"))):
+        raise ValueError("Changing indexed sources or alias in place is refused; use a separate profile and new index")
     if not previous and (state / "index.db").exists():
         raise ValueError("Unowned existing index; use an empty state directory instead of adopting it in place")
     return binding
@@ -133,10 +173,33 @@ def run(ctx, args):
         home = get_hermes_home()
         binding = ctx.get_config("binding")
         pending = ctx.get_config("pending_binding")
-        current = (load_config_readonly().get("mcp_servers") or {}).get("noema")
+        alias = args.alias if op == "setup" else (binding or {}).get("alias", "noema")
+        if alias not in {"noema", "cortex"}:
+            raise ValueError("Saved MCP alias is not supported")
+        config_key = f"mcp_servers.{alias}"
+        current = (load_config_readonly().get("mcp_servers") or {}).get(alias)
+        if op == "recall-off":
+            ctx.set_config("recall_routes", {})
+            if ctx.get_config("recall_routes") != {}:
+                raise ValueError("Recall settings could not be read back")
+            print("Automatic Noema recall is disabled.")
+            return 0
+        if op == "recall-on":
+            if not isinstance(binding, dict) or "recall" not in binding["capabilities"]:
+                raise ValueError("Complete vault setup with the recall capability before opting in")
+            if not all(re.fullmatch(r"[A-Za-z0-9_-]{1,128}", value)
+                       for value in (args.sender_id, args.session_id)):
+                raise ValueError("Supply verified platform sender and Hermes session IDs")
+            # Replace rather than accumulate identities implicitly.
+            routes = {"platform": args.platform, "sender_id": args.sender_id, "session_id": args.session_id}
+            ctx.set_config("recall_routes", routes)
+            if ctx.get_config("recall_routes") != routes:
+                raise ValueError("Recall settings could not be read back")
+            print("Saved one automatic recall route. Verify the intended sender and chat before relying on it.")
+            return 0
         if op == "setup":
             binding = _binding(args, home, binding or pending)
-            print("Noema will index the selected sources; source text stays in the private index and retrieved excerpts can reach your agent's model.")
+            print("Noema may download engine dependencies into a dedicated native Hermes environment. It will index the selected sources; source text stays in the private index and retrieved excerpts can reach your agent's model.")
             print(json.dumps(binding, ensure_ascii=False))
             if "http" in binding["capabilities"]:
                 print("Loopback HTTP is not authenticated; only start it on a trusted local machine.")
@@ -155,10 +218,13 @@ def run(ctx, args):
             _enforce_owned(current, desired)
             if op == "disconnect":
                 if current is not None:
-                    set_config_value("mcp_servers.noema.enabled", "false", force=True)
-                    live = load_config_readonly()["mcp_servers"]["noema"]
+                    set_config_value(f"{config_key}.enabled", "false", force=True)
+                    live = load_config_readonly()["mcp_servers"][alias]
                     if live.get("enabled") is not False:
                         raise ValueError("Native disconnect could not be read back")
+                ctx.set_config("recall_routes", {})
+                if ctx.get_config("recall_routes") != {}:
+                    raise ValueError("Recall settings could not be read back")
                 print("Disconnected in saved config; vault/index retained. Refresh active Hermes sessions before relying on changed exposure.")
                 return 0
 
@@ -168,6 +234,7 @@ def run(ctx, args):
             print(json.dumps({"engine": __version__, "configured": current is not None,
                               "enabled": bool(current and current.get("enabled", True)),
                               "capabilities": binding["capabilities"],
+                              "engine_interpreter_exists": Path(binding.get("interpreter", "")).is_file(),
                               "index_exists": (Path(binding["state_dir"]) / "index.db").is_file()}))
             return 0
         if op == "serve" and (not current or current.get("enabled") is False):
@@ -178,50 +245,41 @@ def run(ctx, args):
         _engine(binding)
         _private_state(Path(binding["state_dir"]))
         if op in {"setup", "refresh", "repair"}:
+            if op in {"setup", "repair"}:
+                binding["interpreter"] = provision_engine(desired["command"])
             if op == "setup":
                 ctx.set_config("pending_binding", binding)
                 if ctx.get_config("pending_binding") != binding:
                     raise ValueError("Could not save the retry checkpoint")
             if op == "setup" and "semantic" in binding["capabilities"]:
-                from .cortex import embed
-
                 if args.pull_local_model:
                     ollama = shutil.which("ollama")
                     if not ollama:
                         raise ValueError("Local Ollama executable is missing; install and start Ollama before retrying")
                     subprocess.run([ollama, "pull", "nomic-embed-text"], check=True, timeout=900)
-                # The engine checks dimensionality. There is no fallback to a
-                # remote provider or to a model other than the disclosed one.
-                embed.embed_query("Noema local setup verification")
-            from .cortex import index
-
-            if index.main(["build"]) != 0:
+                if launch_engine(binding, "cortex.embed_probe", timeout=25):
+                    raise ValueError("Local embedding probe failed; no new route activated")
+            if launch_engine(binding, "cortex.index", "build") != 0:
                 raise ValueError("Index reconciliation incomplete; no new MCP route activated")
-            if op == "setup":
+            if op in {"setup", "repair"}:
                 ctx.set_config("binding", binding)
                 if ctx.get_config("binding") != binding:
                     raise ValueError("Native binding write could not be read back")
             if op != "refresh":
-                if current != (load_config_readonly().get("mcp_servers") or {}).get("noema"):
+                if current != (load_config_readonly().get("mcp_servers") or {}).get(alias):
                     raise ValueError("MCP configuration changed during indexing; recheck ownership before retrying")
-                set_config_value("mcp_servers.noema", json.dumps(desired), force=True)
-                if load_config_readonly()["mcp_servers"]["noema"] != desired:
+                set_config_value(config_key, json.dumps(desired), force=True)
+                if load_config_readonly()["mcp_servers"][alias] != desired:
                     raise ValueError("Native MCP entry could not be read back")
                 if op == "setup":
                     ctx.set_config("pending_binding", None)
-                print("Saved Noema connection. Verify with 'hermes mcp test noema' and use a fresh session.")
+                print(f"Saved Noema connection. Verify with 'hermes mcp test {alias}' and use a fresh session.")
             return 0
         if op == "watch":
-            from .cortex import watch
-
-            return watch.main()
+            return launch_engine(binding, "cortex.watch", replace=True)
         if op == "web":
-            from .cortex import http_api
-
-            return http_api.main()
-        from .cortex import server
-
-        return server.main(["--http"] if op == "http-mcp" else [])
+            return launch_engine(binding, "cortex.http_api", replace=True)
+        return launch_engine(binding, "cortex.server", *(["--http"] if op == "http-mcp" else []), replace=True)
     except Exception as exc:
         # Engine/network exceptions can contain local paths or content. Keep
         # registration and service stderr bounded; setup already displays paths
