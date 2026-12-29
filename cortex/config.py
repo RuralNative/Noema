@@ -154,6 +154,7 @@ EMBED_BATCH_SIZE = max(1, int(os.environ.get("CORTEX_EMBED_BATCH_SIZE", "16")))
 # Default logs carry counts and states only — no note names, no note text.
 # Opt in to file paths in index/watch logs with CORTEX_LOG_PATHS=1.
 LOG_PATHS = _flag("CORTEX_LOG_PATHS")
+INDEX_READ_ONLY = _flag("CORTEX_INDEX_READ_ONLY")
 
 
 def lock_dir() -> Path:
@@ -193,6 +194,8 @@ if not 0 <= CHUNK_OVERLAP < CHUNK_CHARS or EMBED_DIM <= 0 or MAX_INDEX_FILE_BYTE
 
 
 CAPABILITIES = capabilities(os.environ.get("CORTEX_CAPABILITIES", "graph,recall"))
+if INDEX_READ_ONLY and (ALLOW_EXEC or CAPABILITIES & {"write", "destructive", "semantic-watch", "http-write", "generation"}):
+    raise ValueError("A shared index reader cannot enable mutation or shell capabilities")
 
 
 def require(*names: str) -> None:

@@ -25,6 +25,11 @@ jobs:
           python -m pip install -e .
       - name: Byte-compile
         run: python -m compileall -q cortex tests
+      - name: Check native Hermes package matches its source
+        if: matrix.python-version == '3.12'
+        run: |
+          bash integrations/refresh-hermes-package.sh
+          test -z "$(git status --porcelain --untracked-files=all -- integrations/hermes-native)"
       - name: Tests
         run: python -m unittest discover -s tests -v
       - name: Bounded synthetic measurements

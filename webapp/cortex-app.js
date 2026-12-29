@@ -216,7 +216,7 @@ function refreshGraphChrome() {
 /* ===========================================================================
    MARKDOWN
    ========================================================================= */
-function stripFrontmatter(md) { return md.replace(/^﻿?---\r?\n[\s\S]*?\r?\n---\r?\n?/, ''); }
+function stripFrontmatter(md) { return md.replace(/^\uFEFF?---\r?\n[\s\S]*?\r?\n---\r?\n?/, ''); }
 function renderInline(s) {
   s = esc(s);
   s = s.replace(/\[\[([^\]]+)\]\]/g, (_, inner) => {

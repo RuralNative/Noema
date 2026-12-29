@@ -119,9 +119,8 @@ struct SettingsView: View {
     }
     private var aboutBody: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Prop(k: "Version", v: Updater.current)
+            Prop(k: "Version", v: DesktopBuild.version)
             HStack(spacing: 10) {
-                MiniButton(title: "Check for Updates", sym: Sym.refresh) { state.checkForUpdates() }
                 MiniButton(title: "Cortex on GitHub", sym: "arrow.up.right") { state.openRepo() }
                 Spacer()
             }.padding(.top, 2)

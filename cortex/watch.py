@@ -137,6 +137,8 @@ class _Handler(FileSystemEventHandler):
 
 
 def main() -> int:
+    if config.INDEX_READ_ONLY:
+        raise RuntimeError("only the index owner can watch a shared index")
     if "semantic" in config.CAPABILITIES:
         config.require("semantic-watch")
     handler = _Handler()

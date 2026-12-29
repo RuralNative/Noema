@@ -25,6 +25,10 @@ A cooperating Python host can also [retrieve context before each request](#autom
 
 **Upgrading from Cortex or v0.2.0?** Start with a separate environment and a new private database. [Check compatibility and rollback](docs/MIGRATION.md) before opening an older index. The distribution and Python import remain `cortex`. The commands `cortex-index`, `cortex-server` and `cortex-watch`, the MCP name `cortex` and the `CORTEX_*` prefix remain. Permissions, defaults and some tool inputs have changed.
 
+## Hermes Agent
+
+The [native Hermes integration preview](docs/HERMES.md) bundles the engine and active offline Web UI in `integrations/hermes-native` and uses native Hermes dependency and MCP management. The historical `integrations/hermes` catalog package is guidance only. Use the native preview only at a separately reviewed pin; do not treat the old catalog listing as an approval of it.
+
 ## Install from source
 
 Use Python 3.10 or later with SQLite FTS5 and loadable extensions. In a fresh POSIX shell, set `REVIEWED_COMMIT` to the full commit you verified for this source. For a release, check the tag target on the [releases page](https://github.com/RuralNative/Noema/releases). Review the origin and revision before installing. Installation downloads dependencies and starts no services.

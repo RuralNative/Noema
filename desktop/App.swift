@@ -23,9 +23,6 @@ struct CortexApp: App {
             CommandGroup(replacing: .appInfo) {
                 Button("About Cortex") { state.showAbout() }
             }
-            CommandGroup(after: .appInfo) {
-                Button("Check for Updates…") { state.checkForUpdates() }
-            }
             CommandGroup(replacing: .newItem) {       // restores the File menu
                 Button("Open Note…") { state.openNotePicker() }.keyboardShortcut("o", modifiers: .command)
                 Button("Open Vault…") { state.showOnboarding = true }.keyboardShortcut("o", modifiers: [.command, .shift])
@@ -132,7 +129,6 @@ final class AppState: ObservableObject {
         await reload()
         startPolling()
         startWatching()
-        checkForUpdates(silent: true)        // auto-check GitHub Releases on launch
         Task { await refreshSetupStatus() }
     }
 
@@ -176,34 +172,6 @@ final class AppState: ObservableObject {
 
     func alert(_ title: String, _ msg: String) {
         let a = NSAlert(); a.messageText = title; a.informativeText = msg; a.addButton(withTitle: "OK"); a.runModal()
-    }
-
-    // MARK: - auto-update (GitHub Releases)
-
-    @Published var checkingUpdate = false
-
-    func checkForUpdates(silent: Bool = false) {
-        guard !checkingUpdate else { return }
-        checkingUpdate = true
-        Task { @MainActor in
-            defer { checkingUpdate = false }
-            guard let rel = await Updater.latest() else {
-                if !silent { alert("Couldn't check for updates", "Couldn't reach GitHub — try again later.") }
-                return
-            }
-            if Updater.isNewer(rel.version, than: Updater.current) {
-                let a = NSAlert()
-                a.messageText = "Update available — Cortex \(rel.version)"
-                a.informativeText = "You have \(Updater.current). Download and install \(rel.version)? Cortex will relaunch."
-                a.addButton(withTitle: "Install & Relaunch"); a.addButton(withTitle: "Later")
-                if a.runModal() == .alertFirstButtonReturn {
-                    do { try await Updater.install(rel) }
-                    catch { alert("Update failed", error.localizedDescription) }
-                }
-            } else if !silent {
-                alert("You're up to date", "Cortex \(Updater.current) is the latest version.")
-            }
-        }
     }
 
     // MARK: - all-in-one setup + MCP wiring
